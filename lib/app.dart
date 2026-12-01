@@ -1,6 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'auth/wallet_auth_controller.dart';
 import 'org/org_state.dart';
@@ -69,11 +68,11 @@ class _ErebrusAppState extends State<ErebrusApp> with WidgetsBindingObserver {
         scaffoldMessengerKey: _messengerKey,
         title: 'Erebrus AI',
         debugShowCheckedModeBanner: false,
-        localizationsDelegates: const [
-          GlobalMaterialLocalizations.delegate,
-          GlobalWidgetsLocalizations.delegate,
-          GlobalCupertinoLocalizations.delegate,
-        ],
+        // material_ui's bundle: the Material, Cupertino and Widgets delegates
+        // in one const list. Importing flutter_localizations directly for
+        // GlobalMaterialLocalizations would now be ambiguous, since
+        // material_ui defines that name too.
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
         supportedLocales: const [Locale('en')],
         theme: _buildTheme(),
         builder: (context, child) => AnnotatedRegion<SystemUiOverlayStyle>(
