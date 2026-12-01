@@ -49,18 +49,25 @@ class _DesktopShellState extends State<DesktopShell>
   Future<void> _initialize() async {
     try {
       await windowManager.ensureInitialized();
-      // A tray-owned app should never have a second launcher in the Dock or
-      // taskbar. On macOS this switches the process to accessory mode; the
+      // macOS only. A tray-owned app should never have a second launcher in
+      // the Dock, and there this switches the process to accessory mode; the
       // native LSUIElement setting also prevents a Dock icon from flashing
       // briefly before Flutter has initialized.
       //
-      // skipTaskbar has to be applied through waitUntilReadyToShow: on Windows
+      // Windows is not the same request, which is why this is not `true`. The
+      // one flag behind skipTaskbar there, WS_EX_TOOLWINDOW, takes the window
+      // out of Alt+Tab as well as the taskbar, so asking for it leaves a
+      // *visible* window with nothing to switch back to. Nothing is lost by
+      // skipping it: a window hidden to the tray is hidden with SW_HIDE, and
+      // Windows gives taskbar buttons only to visible windows, so the button
+      // goes away on its own and comes back with the window.
+      //
+      // skipTaskbar must be applied through waitUntilReadyToShow regardless:
       // that is the only call which constructs the ITaskbarList3 COM instance
-      // the native SetSkipTaskbar dereferences, so invoking it directly aborts
-      // the process with an access violation. The call is a no-op on macOS and
-      // Linux.
+      // the native SetSkipTaskbar dereferences, so invoking setSkipTaskbar
+      // directly aborts the process with an access violation.
       await windowManager.waitUntilReadyToShow(
-        const WindowOptions(skipTaskbar: true),
+        WindowOptions(skipTaskbar: Platform.isMacOS),
       );
       await windowManager.setPreventClose(true);
       _initialized = true;

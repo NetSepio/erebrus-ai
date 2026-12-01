@@ -22,6 +22,7 @@ concurrency:
 # production. They are compiled into the app, so they are configuration rather
 # than credentials; signing secrets stay scoped to the steps that use them.
 env:
+  FLUTTER_VERSION: "3.47.7"
   REOWN_PROJECT_ID: ${{ secrets.REOWN_PROJECT_ID || vars.REOWN_PROJECT_ID }}
   GATEWAY_URL: ${{ vars.GATEWAY_URL || 'https://gateway.erebrus.io' }}
   EREBRUS_WEB_ORIGIN: ${{ vars.EREBRUS_WEB_ORIGIN || 'https://erebrus.io' }}
@@ -117,6 +118,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - run: cp env.example .env
@@ -144,6 +146,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Check signing secrets
@@ -304,6 +307,7 @@ jobs:
         if: steps.gate.outputs.enabled == 'true'
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       # erebrus_speech uses SpeechAnalyzer, which needs the iOS/macOS 26 SDK,
@@ -372,6 +376,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - run: scripts/write-ci-env.sh
@@ -416,6 +421,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       # The runner default is PowerShell, which hands `scripts/*.sh` to the

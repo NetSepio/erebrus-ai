@@ -31,6 +31,23 @@ Notable user-facing changes to Erebrus AI are documented here.
   directory was never written and the step could only fail. Minification now
   produces the mappings it expects.
 
+### Windows
+
+- **The window could not be switched back to.** The app asked for
+  `skipTaskbar` at startup so that a tray-owned app has no second launcher.
+  That is the right request on macOS, where it means accessory mode and no Dock
+  icon. On Windows the single flag behind it, `WS_EX_TOOLWINDOW`, also takes
+  the window out of Alt+Tab — so switching away from a *visible* window left
+  nothing to switch back to. The app stayed open behind everything else and
+  reappeared only once the windows in front of it were moved or closed (#3).
+
+  The flag is now asked for on macOS only, so a visible window on Windows
+  always keeps its taskbar button and its Alt+Tab entry. Nothing is given up by
+  leaving it off there: hiding to the tray hides the window outright, and
+  Windows gives taskbar buttons only to visible windows, so the button goes
+  away with the window and comes back with it. macOS keeps accessory mode
+  exactly as before.
+
 ## 1.1.2+4 — 2026-11-02
 
 ### Model catalog

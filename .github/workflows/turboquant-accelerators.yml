@@ -11,6 +11,12 @@ on:
           - CUDA
           - HIP
 
+# Flutter is pinned so a new stable release cannot change analyzer results
+# under the project. Bump it deliberately, once `flutter analyze` and
+# `flutter test` pass on the new version.
+env:
+  FLUTTER_VERSION: "3.47.7"
+
 jobs:
   package:
     name: ${{ inputs.accelerator }} package
@@ -25,6 +31,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Create .env placeholder
