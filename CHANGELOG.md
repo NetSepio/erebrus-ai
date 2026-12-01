@@ -2,6 +2,35 @@
 
 Notable user-facing changes to Erebrus AI are documented here.
 
+## 1.1.3+5 — 2026-12-01
+
+### Android release builds
+
+- **Release builds now run R8.** `android/app/build.gradle.kts` carried a
+  comment saying release builds already shrank and obfuscated code through
+  "the Flutter Gradle plugin's defaults". They did not. There was no
+  `buildTypes.release` block, so minification was off and every class shipped
+  under its original name — which is what Play Console reports as DEX code
+  optimisation below its threshold. `proguard-rules.pro` existed but no
+  `proguardFiles` ever referenced it, so its Gson and notification keep rules
+  had no effect either.
+
+  `isMinifyEnabled` and `isShrinkResources` are on for both store flavors now,
+  with `proguard-android-optimize.txt` and `proguard-rules.pro`. The keep rules
+  gained what this app needs on top of the ones already there: `-dontwarn` for
+  the Flutter embedding's optional Play Core references and for
+  solana_mobile_client, whose adapter resolves its scenario classes
+  reflectively, and a keep for annotated JNI entry points anywhere in the app.
+
+  Dart code is unaffected either way: it ships as a native snapshot in
+  `libapp.so` rather than as DEX, so Play's measurement never saw it.
+
+- **The release workflow's mapping archive can work.** `release.yml` already
+  zipped `build/app/outputs/mapping/*/mapping.txt` so a stack trace from a
+  published APK can be read, under `set -euo pipefail`. R8 never ran, so that
+  directory was never written and the step could only fail. Minification now
+  produces the mappings it expects.
+
 ## 1.1.2+4 — 2026-11-02
 
 ### Model catalog
