@@ -399,6 +399,7 @@ class _FirstModelPageState extends State<FirstModelPage> {
       try {
         await ModelPackageService.instance.downloadVariant(
           variant,
+          label: entry.name,
           onProgress: (_, received, total) {
             if (!mounted || total <= 0) return;
             setState(() {

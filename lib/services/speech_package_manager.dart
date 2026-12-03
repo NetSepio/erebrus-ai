@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -391,6 +392,9 @@ class SpeechPackageManager extends ChangeNotifier {
         sink.add(chunk);
         _receivedBytes += chunk.length;
         notifyListeners();
+        unawaited(
+          PowerService.instance.updateDownload(spec.displayName, progress),
+        );
       }
     } finally {
       await sink.close();

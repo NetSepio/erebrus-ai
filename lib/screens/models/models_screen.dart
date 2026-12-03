@@ -1483,9 +1483,15 @@ class _LocalListState extends State<_LocalList> {
       }
       if (updating) {
         await InferenceService.instance.unload();
-        await ModelPackageService.instance.updateVariant(variant);
+        await ModelPackageService.instance.updateVariant(
+          variant,
+          label: entry.name,
+        );
       } else {
-        await ModelPackageService.instance.downloadVariant(variant);
+        await ModelPackageService.instance.downloadVariant(
+          variant,
+          label: entry.name,
+        );
       }
       final packagePath = await ModelPackageService.instance.packagePath(
         variant.id,
