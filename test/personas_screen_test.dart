@@ -6,7 +6,7 @@ import 'package:erebrus_ai/org/org_state.dart';
 import 'package:erebrus_ai/screens/personas/personas_screen.dart';
 import 'package:erebrus_ai/services/persona_service.dart';
 import 'package:erebrus_ai/state/app_state.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 

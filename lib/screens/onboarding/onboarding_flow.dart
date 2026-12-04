@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../data/catalog_service.dart';
@@ -399,6 +399,7 @@ class _FirstModelPageState extends State<FirstModelPage> {
       try {
         await ModelPackageService.instance.downloadVariant(
           variant,
+          label: entry.name,
           onProgress: (_, received, total) {
             if (!mounted || total <= 0) return;
             setState(() {

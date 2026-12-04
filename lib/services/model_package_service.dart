@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -116,10 +117,21 @@ class ModelPackageService extends ChangeNotifier {
     }
   }
 
+  /// The human-readable name shown while [variant] downloads.
+  ///
+  /// Falls back to the model id, which is what the notification used to show
+  /// for every package download.
+  @visibleForTesting
+  static String downloadLabel(ModelVariant variant, String? label) {
+    final trimmed = label?.trim() ?? '';
+    return trimmed.isEmpty ? variant.modelId : trimmed;
+  }
+
   Future<InstalledModel> downloadVariant(
     ModelVariant variant, {
     ModelDownloadProgress? onProgress,
     bool replaceExisting = false,
+    String? label,
   }) async {
     _validateVariant(variant);
     if (_downloading.contains(variant.id)) {
@@ -133,7 +145,8 @@ class ModelPackageService extends ChangeNotifier {
     _receivedBytes[variant.id] = 0;
     _totalBytes[variant.id] = variant.sizeBytes;
     notifyListeners();
-    await PowerService.instance.startDownload(variant.modelId);
+    final notificationLabel = downloadLabel(variant, label);
+    await PowerService.instance.startDownload(notificationLabel);
     Directory? staging;
     Directory? displaced;
     InstalledModel? displacedRecord;
@@ -184,6 +197,16 @@ class ModelPackageService extends ChangeNotifier {
             _receivedBytes[variant.id] = aggregateReceived;
             _totalBytes[variant.id] = aggregateTotal;
             notifyListeners();
+            if (aggregateTotal > 0) {
+              // Not awaited: this runs per network chunk, and PowerService
+              // drops repeats and serialises the ones it keeps.
+              unawaited(
+                PowerService.instance.updateDownload(
+                  notificationLabel,
+                  aggregateReceived / aggregateTotal,
+                ),
+              );
+            }
             onProgress?.call(artifactId, aggregateReceived, aggregateTotal);
           },
         );
@@ -269,8 +292,8 @@ class ModelPackageService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<InstalledModel> updateVariant(ModelVariant variant) =>
-      downloadVariant(variant, replaceExisting: true);
+  Future<InstalledModel> updateVariant(ModelVariant variant, {String? label}) =>
+      downloadVariant(variant, replaceExisting: true, label: label);
 
   Future<bool> rollback(String variantId) async {
     final previousRecord = _previous[variantId];

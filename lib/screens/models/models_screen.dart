@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../data/catalog_service.dart';
@@ -1483,9 +1483,15 @@ class _LocalListState extends State<_LocalList> {
       }
       if (updating) {
         await InferenceService.instance.unload();
-        await ModelPackageService.instance.updateVariant(variant);
+        await ModelPackageService.instance.updateVariant(
+          variant,
+          label: entry.name,
+        );
       } else {
-        await ModelPackageService.instance.downloadVariant(variant);
+        await ModelPackageService.instance.downloadVariant(
+          variant,
+          label: entry.name,
+        );
       }
       final packagePath = await ModelPackageService.instance.packagePath(
         variant.id,

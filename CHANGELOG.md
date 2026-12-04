@@ -2,7 +2,65 @@
 
 Notable user-facing changes to Erebrus AI are documented here.
 
-## 1.1.3+5 — 2026-12-01
+## 1.1.3+5 — 2026-12-03
+
+### Android notifications
+
+- **Downloads showed no notification at all on Android 13 and newer.** The app
+  holds a `dataSync` foreground service while a model downloads or the local
+  node serves, and Android requires such a service to post a notification.
+  From Android 13 `POST_NOTIFICATIONS` is a runtime permission, and without it
+  the system keeps the service running but shows its notice only in the Task
+  Manager — never in the notification drawer. Nothing in the app asked for that
+  permission on either path: the single request lived inside the legacy
+  catalogue downloader, which package downloads and the serving toggle never
+  reach. It is now requested once, from the tap that starts the service, which
+  is where Android wants the prompt raised.
+
+- **The download notification never moved.** It was written once when the
+  download started and left alone until it ended, so it read
+  `Downloading <model>` from 0% through 100% while the in-app progress bar
+  advanced normally. Only the legacy catalogue path ever reported progress;
+  package, Whisper and speech downloads called `startDownload` and
+  `stopDownload` with nothing in between. All four report progress now, so the
+  notification reads `Downloading <model> · 42%` and keeps up. Updates are
+  collapsed to one per whole percent, so a fast connection no longer spends a
+  platform-channel round trip on every network chunk.
+
+- **The notification named the package, not the model.** Package downloads
+  showed the raw model id — `Downloading smollm2-360m-instruct` — because that
+  is the identifier the installer works in. The catalogue's display name is
+  carried through now, so it reads `Downloading SmolLM2 360M Instruct`.
+
+### Android 15 foreground-service limits
+
+- **A long serving session could end in a crash.** `flutter_foreground_task`
+  was pinned at 8.17.0, which overrides neither `Service.onTimeout` overload.
+  From Android 15 the system gives all of an app's `dataSync` services six
+  hours in any 24-hour period, then calls `onTimeout` and expects the service
+  to call `stopSelf()` within seconds; if it does not, Android raises
+  `RemoteServiceException` — "A foreground service of type dataSync did not
+  stop within its timeout". The app targets SDK 36, so the cap applies, and the
+  timer only resets when the user brings the app forward. A node left serving
+  in the background past the budget was therefore killed by an exception
+  rather than stopped.
+
+  The plugin is now 11.0.3, which overrides both `onTimeout` overloads, stops
+  the service cleanly, and passes an `isTimeout` flag to the task handler's
+  `onDestroy`. Nothing in the project's Gradle setup had to move: it already
+  runs ahead of what the upgrade asks for (AGP 9.0.1, Kotlin 2.3.20, Gradle
+  9.1.0, and the `kotlin { compilerOptions { … } }` block the migration note
+  describes). The only forced change was the checked-in iOS Swift Package
+  aggregate, because the plugin gained Swift Package Manager support in 11.0.0
+  and so now belongs in it.
+
+- **The notification no longer thrashes after the system stops the service.**
+  Once Android takes a timed-out service away, starting it again raises
+  `ForegroundServiceStartNotAllowedException` — and the old code would have
+  tried once per percent of progress for the rest of the download. Finding the
+  service gone after we started it, while work is still in progress, is now
+  read for what it is: the budget running out. The service is left stopped
+  until the work ends, and the download itself carries on.
 
 ### Android release builds
 
