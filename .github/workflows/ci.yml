@@ -13,6 +13,12 @@ concurrency:
 permissions:
   contents: read
 
+# Flutter is pinned so a new stable release cannot change analyzer results
+# under the project. Bump it deliberately, once `flutter analyze` and
+# `flutter test` pass on the new version.
+env:
+  FLUTTER_VERSION: "3.47.7"
+
 jobs:
   gitleaks:
     runs-on: ubuntu-latest
@@ -48,6 +54,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       # pubspec.yaml bundles .env as an asset.
@@ -67,7 +74,18 @@ jobs:
     name: Build macOS (${{ matrix.arch }}, unsigned)
     needs: verify
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # 90, not 60, because of the Intel leg. mlx-swift compiles its Metal
+    # kernels from source on every run and macos-26-intel takes roughly 2.5x
+    # as long at it as macos-26: this job measured 49.7 minutes on 2026-11-02,
+    # then overran 60 twice — 61.4 on 2026-12-01 and 60.5 on 2026-12-03 — and
+    # was cancelled part-way through `flutter build macos --release`. The arm64
+    # leg has stayed between 22 and 33 minutes and is nowhere near either bound.
+    #
+    # This buys headroom; it does not fix the cause. Intel macOS ships no MLX
+    # accelerator (docs/DEVICE_RELEASE_MATRIX.md), so the hour goes on Metal
+    # shaders the x86_64 app can never run. Keeping erebrus_mlx out of this leg
+    # is the change that would actually make it fast.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -89,6 +107,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       # erebrus_speech uses SpeechAnalyzer, which needs the iOS/macOS 26 SDK,
@@ -156,6 +175,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       # erebrus_speech uses SpeechAnalyzer, which needs the iOS/macOS 26 SDK,
@@ -211,6 +231,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - run: cp env.example .env
@@ -305,6 +326,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - run: cp env.example .env
@@ -346,6 +368,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - run: cp env.example .env

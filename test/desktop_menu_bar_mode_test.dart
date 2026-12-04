@@ -13,8 +13,13 @@ void main() {
     // directly aborts the process with an access violation, so assert the
     // direct call never comes back.
     expect(shell, contains('windowManager.waitUntilReadyToShow('));
-    expect(shell, contains('WindowOptions(skipTaskbar: true)'));
     expect(shell, isNot(contains('windowManager.setSkipTaskbar(')));
+    // Asked for on macOS only: on Windows the one flag behind it
+    // (WS_EX_TOOLWINDOW) also removes the window from Alt+Tab, leaving a
+    // visible window that cannot be switched back to. A window hidden to the
+    // tray loses its taskbar button anyway, so Windows needs nothing here.
+    expect(shell, contains('WindowOptions(skipTaskbar: Platform.isMacOS)'));
+    expect(shell, isNot(contains('WindowOptions(skipTaskbar: true)')));
     expect(shell, contains('void onWindowClose()'));
     expect(shell, contains('windowManager.hide()'));
     expect(shell, contains("case 'open':"));

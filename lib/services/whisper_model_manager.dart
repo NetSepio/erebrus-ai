@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -240,6 +241,9 @@ class WhisperModelManager extends ChangeNotifier {
         sink.add(chunk);
         _receivedBytes = _receivedBytes + chunk.length;
         notifyListeners();
+        unawaited(
+          PowerService.instance.updateDownload(spec.displayName, progress),
+        );
       }
       if (_cancelRequested) throw const WhisperDownloadCancelled();
       await sink.close();

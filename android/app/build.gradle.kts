@@ -76,9 +76,25 @@ android {
         }
     }
 
-    // Release builds keep the Flutter Gradle plugin's defaults: R8 shrinks and
-    // obfuscates code and removes unused resources, using Flutter's keep rules
-    // plus proguard-rules.pro. Play Console flags unobfuscated release code.
+    buildTypes {
+        release {
+            // R8: shrink, optimise and obfuscate the Java/Kotlin DEX. The
+            // Flutter Gradle plugin does not turn this on, so without this
+            // block release builds shipped under their original names
+            // and Play Console flagged the obfuscation ratio. It also made
+            // release.yml's mapping step fail, since no mapping was written.
+            //
+            // Dart code is not in the DEX — it ships as a native snapshot in
+            // libapp.so and is unaffected either way. Keep rules live in
+            // proguard-rules.pro, which until now was never referenced.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
 
     androidComponents {
         onVariants { variant ->

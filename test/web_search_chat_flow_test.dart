@@ -10,7 +10,7 @@ import 'package:erebrus_ai/org/org_state.dart';
 import 'package:erebrus_ai/services/connection_service.dart';
 import 'package:erebrus_ai/services/tools/web_tools.dart';
 import 'package:erebrus_ai/state/app_state.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
