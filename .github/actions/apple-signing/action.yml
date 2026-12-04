@@ -1,0 +1,115 @@
+name: Set up Apple distribution signing
+description: >
+  Imports the App Store distribution certificates into a temporary keychain and
+  writes the App Store Connect API key where xcodebuild and altool look for it.
+  The keychain is deleted when the job ends, and the runner is discarded anyway.
+
+inputs:
+  distribution-cert-p12:
+    description: Base64 of the Apple Distribution .p12 (certificate plus private key)
+    required: true
+  distribution-cert-password:
+    description: Password the .p12 was exported with
+    required: true
+  installer-cert-p12:
+    description: Base64 of the Mac Installer Distribution .p12; macOS only, which signs a .pkg
+    required: false
+    default: ""
+  installer-cert-password:
+    description: Password the installer .p12 was exported with
+    required: false
+    default: ""
+  asc-key-id:
+    description: App Store Connect API key id
+    required: true
+  asc-issuer-id:
+    description: App Store Connect API issuer id
+    required: true
+  asc-private-key:
+    description: Contents of the AuthKey_*.p8 file
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check the signing secrets are present
+      shell: bash
+      env:
+        CERT: ${{ inputs.distribution-cert-p12 }}
+        KEY: ${{ inputs.asc-private-key }}
+        KEY_ID: ${{ inputs.asc-key-id }}
+        ISSUER: ${{ inputs.asc-issuer-id }}
+      run: |
+        set -euo pipefail
+        missing=()
+        [[ -n "${CERT}"   ]] || missing+=(APPLE_DIST_CERT_P12)
+        [[ -n "${KEY}"    ]] || missing+=(APP_STORE_CONNECT_PRIVATE_KEY)
+        [[ -n "${KEY_ID}" ]] || missing+=(APP_STORE_CONNECT_KEY_ID)
+        [[ -n "${ISSUER}" ]] || missing+=(APP_STORE_CONNECT_ISSUER_ID)
+        if (( ${#missing[@]} )); then
+          echo "::error::ENABLE_TESTFLIGHT is on but these secrets are empty: ${missing[*]}"
+          exit 1
+        fi
+
+    - name: Import the certificates
+      shell: bash
+      env:
+        CERT: ${{ inputs.distribution-cert-p12 }}
+        CERT_PASSWORD: ${{ inputs.distribution-cert-password }}
+        INSTALLER_CERT: ${{ inputs.installer-cert-p12 }}
+        INSTALLER_PASSWORD: ${{ inputs.installer-cert-password }}
+      run: |
+        set -euo pipefail
+        keychain="${RUNNER_TEMP}/signing.keychain-db"
+        # Random, never logged, and thrown away with the runner. It only guards
+        # a keychain that exists for the length of this job.
+        password=$(/usr/bin/openssl rand -base64 24)
+        echo "SIGNING_KEYCHAIN=${keychain}" >> "${GITHUB_ENV}"
+
+        security create-keychain -p "${password}" "${keychain}"
+        security set-keychain-settings -lut 21600 "${keychain}"
+        security unlock-keychain -p "${password}" "${keychain}"
+
+        import() {
+          local b64="$1" pass="$2" name="$3" path="${RUNNER_TEMP}/${3}.p12"
+          printf '%s' "${b64}" | base64 --decode > "${path}"
+          # -A would trust every tool; -T limits it to the two that sign here.
+          security import "${path}" -k "${keychain}" -P "${pass}" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild -f pkcs12
+          rm -f "${path}"
+          echo "imported ${name}"
+        }
+
+        import "${CERT}" "${CERT_PASSWORD}" distribution
+        if [[ -n "${INSTALLER_CERT}" ]]; then
+          import "${INSTALLER_CERT}" "${INSTALLER_PASSWORD}" installer
+        fi
+
+        # Without this codesign stops to ask for the keychain password, which
+        # on a headless runner means hanging until the job times out.
+        security set-key-partition-list -S apple-tool:,apple:,codesign: \
+          -s -k "${password}" "${keychain}" > /dev/null
+
+        # Put it first but keep the login keychain, so Apple's intermediate
+        # certificates stay resolvable.
+        security list-keychains -d user -s "${keychain}" $(security list-keychains -d user | tr -d '"')
+        security default-keychain -s "${keychain}"
+
+        echo "--- identities available to codesign ---"
+        security find-identity -v -p codesigning "${keychain}"
+
+    - name: Write the App Store Connect API key
+      shell: bash
+      env:
+        KEY: ${{ inputs.asc-private-key }}
+        KEY_ID: ${{ inputs.asc-key-id }}
+      run: |
+        set -euo pipefail
+        # altool and xcodebuild both look for AuthKey_<id>.p8 in ~/private_keys.
+        mkdir -p "${HOME}/private_keys"
+        printf '%s\n' "${KEY}" > "${HOME}/private_keys/AuthKey_${KEY_ID}.p8"
+        chmod 600 "${HOME}/private_keys/AuthKey_${KEY_ID}.p8"
+        # A .p8 that lost its newlines in transit fails much later, inside
+        # xcodebuild's provisioning step, with a misleading error.
+        grep -q "BEGIN PRIVATE KEY" "${HOME}/private_keys/AuthKey_${KEY_ID}.p8" \
+          || { echo "::error::APP_STORE_CONNECT_PRIVATE_KEY is not a PEM private key. Paste the .p8 file whole, including the BEGIN and END lines."; exit 1; }

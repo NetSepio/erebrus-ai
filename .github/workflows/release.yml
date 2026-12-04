@@ -278,33 +278,29 @@ jobs:
           path: dist/*
 
   build-macos:
+    # The Runner target signs with NetSepio's Apple Developer team (76KW3AMAW5)
+    # and Sign in with Apple, which CI has no certificate for. Set the repo
+    # variable ENABLE_MACOS_BUILD=true once signing is configured.
+    #
+    # The gate is on the job, not on its steps. A step-level gate still has to
+    # acquire a macos-26 runner before it can decide it has nothing to do, and
+    # the v1.1.3 release failed on exactly that: this job queued 15 minutes for
+    # a runner it wanted only in order to skip, never got one ("not acquired by
+    # Runner of type hosted", during an arm64 capacity shortage), and was
+    # cancelled -- which skipped github-release and stranded the Android
+    # artifacts that had already built. A job-level `if` is evaluated before
+    # any runner is requested, so a disabled macOS build now costs nothing and
+    # cannot fail. github-release treats a skipped macOS build as acceptable.
+    if: ${{ vars.ENABLE_MACOS_BUILD == 'true' }}
     needs: [prepare, verify]
     runs-on: macos-26
     timeout-minutes: 60
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      # The Runner target signs with NetSepio's Apple Developer team
-      # (76KW3AMAW5) and Sign in with Apple, which CI has no certificate for.
-      # Until it does, skip the build (job stays green) instead of failing.
-      # Set the repo variable ENABLE_MACOS_BUILD=true once signing is set up.
-      - name: Check macOS signing availability
-        id: gate
-        env:
-          ENABLED: ${{ vars.ENABLE_MACOS_BUILD }}
-        run: |
-          if [[ "${ENABLED}" == "true" ]]; then
-            echo "enabled=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "enabled=false" >> "${GITHUB_OUTPUT}"
-            echo "::notice::macOS build skipped — needs Apple Developer signing for team 76KW3AMAW5. Set repo variable ENABLE_MACOS_BUILD=true once it is configured."
-          fi
-
       - uses: actions/checkout@v4
-        if: steps.gate.outputs.enabled == 'true'
 
       - uses: subosito/flutter-action@v2
-        if: steps.gate.outputs.enabled == 'true'
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -314,7 +310,6 @@ jobs:
       # and mlx-swift declares swift-tools-version 6.3, which needs Xcode 26.4+
       # (older Xcode crashes resolving packages). Picks the newest stable Xcode.
       - name: Select Xcode 26.4 or newer
-        if: steps.gate.outputs.enabled == 'true'
         run: |
           xcode=$(ls -d /Applications/Xcode_[0-9]*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true)
           version="${xcode##*/Xcode_}"; version="${version%.app}"
@@ -335,23 +330,17 @@ jobs:
           defaults write com.apple.dt.Xcode IDESkipPackagePluginFingerprintValidatation -bool YES
           defaults write com.apple.dt.Xcode IDESkipMacroFingerprintValidation -bool YES
 
-      - if: steps.gate.outputs.enabled == 'true'
-        run: scripts/write-ci-env.sh
-      - if: steps.gate.outputs.enabled == 'true'
-        run: flutter pub get
-      - if: steps.gate.outputs.enabled == 'true'
-        run: scripts/pin-spm-platforms.sh macos
-      - if: steps.gate.outputs.enabled == 'true'
-        run: scripts/ci-annotate.sh flutter build macos --release --dart-define-from-file=.env
+      - run: scripts/write-ci-env.sh
+      - run: flutter pub get
+      - run: scripts/pin-spm-platforms.sh macos
+      - run: scripts/ci-annotate.sh flutter build macos --release --dart-define-from-file=.env
 
       - name: Package macOS app
-        if: steps.gate.outputs.enabled == 'true'
         run: |
           mkdir -p dist
           ditto -c -k --keepParent "build/macos/Build/Products/Release/Erebrus AI.app" "dist/erebrus-ai-macos-${TAG}.zip"
 
       - uses: actions/upload-artifact@v4
-        if: steps.gate.outputs.enabled == 'true'
         with:
           name: macos-${{ env.TAG }}
           if-no-files-found: error
@@ -479,7 +468,19 @@ jobs:
           path: dist/*
 
   github-release:
-    if: github.ref_type == 'tag'
+    # build-macos is skipped whenever ENABLE_MACOS_BUILD is unset, and a
+    # skipped dependency skips its dependents unless the condition contains a
+    # status function -- hence !cancelled(). The other results are checked
+    # explicitly so a genuine build failure still blocks the release, and so
+    # does a real macOS failure once macOS builds are switched on.
+    if: >-
+      ${{ github.ref_type == 'tag' && !cancelled()
+      && needs.prepare.result == 'success'
+      && needs.build-android.result == 'success'
+      && needs.build-linux.result == 'success'
+      && needs.build-windows.result == 'success'
+      && (needs.build-macos.result == 'success'
+          || needs.build-macos.result == 'skipped') }}
     needs: [prepare, build-android, build-macos, build-linux, build-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
