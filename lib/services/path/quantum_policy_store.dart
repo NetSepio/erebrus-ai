@@ -18,15 +18,26 @@ class QuantumPolicyStore extends ChangeNotifier {
   QuantumPolicy _policy = QuantumPolicy.defaults;
   bool _stale = false;
   bool _loaded = false;
+  Future<void>? _loading;
 
   QuantumPolicy get policy => _policy;
 
   /// The cached policy could not be refreshed and is being enforced as is.
   bool get stale => _stale;
 
+  /// Reads the cache once. Every caller, the first or a concurrent one,
+  /// returns only after the cached policy is in force. The shared future is
+  /// kept only while the read runs: a finished one would still complete in
+  /// the zone that created it, which a later caller may not share.
   Future<void> load() async {
     if (_loaded) return;
-    _loaded = true;
+    await (_loading ??= _load().whenComplete(() {
+      _loaded = true;
+      _loading = null;
+    }));
+  }
+
+  Future<void> _load() async {
     try {
       final raw = (await _prefs()).getString(_key);
       if (raw == null || raw.isEmpty) return;
@@ -44,13 +55,19 @@ class QuantumPolicyStore extends ChangeNotifier {
   }
 
   /// Applies a policy the gateway just returned. A profile without
-  /// `quantum_policy` (an older gateway) means the defaults.
+  /// `quantum_policy` (an older gateway, or a partial response) refreshes
+  /// nothing: the cached policy stays in force and is marked stale, so a
+  /// cached `required` never quietly becomes `preferred`. With no cache that
+  /// is the defaults.
   Future<void> apply(QuantumPolicy? fresh) async {
     await load();
-    final next = fresh ?? QuantumPolicy.defaults;
-    _set(next, stale: false);
+    if (fresh == null) {
+      await markStale();
+      return;
+    }
+    _set(fresh, stale: false);
     try {
-      await (await _prefs()).setString(_key, jsonEncode(next.toJson()));
+      await (await _prefs()).setString(_key, jsonEncode(fresh.toJson()));
     } catch (e) {
       debugPrint('[PQ] policy cache write failed (${e.runtimeType})');
     }

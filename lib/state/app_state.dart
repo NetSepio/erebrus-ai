@@ -241,7 +241,7 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     await PowerService.instance.setServing(
       v,
-      label: v ? 'Serving on LAN' : 'Node paused',
+      label: v ? 'Local node serving' : 'Node paused',
     );
     try {
       if (v) {

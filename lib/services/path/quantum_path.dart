@@ -274,8 +274,16 @@ PathDecision selectPath({
     reason: reason,
     policyVersion: version,
   );
-  PathDecision remote(InferencePath path) =>
-      policy.isRequired ? block(PathReason.pqUnavailable) : allow(path);
+  // A remote path keeps its label under `required`; the policy refuses it
+  // (A1: `tunnel` or `public_tls`, PQ_UNAVAILABLE when required).
+  PathDecision remote(InferencePath path) => policy.isRequired
+      ? PathDecision(
+          path: path,
+          allowed: false,
+          reason: PathReason.pqUnavailable,
+          policyVersion: version,
+        )
+      : allow(path);
 
   final scheme = destination.scheme.toLowerCase();
   if (scheme != 'http' && scheme != 'https') {

@@ -8,6 +8,7 @@ import 'package:erebrus_ai/services/local_server_service.dart';
 import 'package:erebrus_ai/services/network_inference_service.dart';
 import 'package:erebrus_ai/services/node_discovery_service.dart';
 import 'package:erebrus_ai/services/path/path_selecting_client.dart';
+import 'package:erebrus_ai/services/path/path_services.dart';
 import 'package:erebrus_ai/services/path/quantum_path.dart';
 import 'package:erebrus_ai/services/path/quantum_policy_store.dart';
 import 'package:erebrus_ai/services/tools/agent_tools.dart';
@@ -64,6 +65,12 @@ Matcher _allowed(InferencePath path) => isA<PathDecision>()
 Matcher _blocked(String reason) => isA<PathDecision>()
     .having((d) => d.allowed, 'allowed', isFalse)
     .having((d) => d.path, 'path', InferencePath.blocked)
+    .having((d) => d.reason, 'reason', reason);
+
+/// Refused by policy on a path that keeps its label (A1 table).
+Matcher _refusedOn(InferencePath path, String reason) => isA<PathDecision>()
+    .having((d) => d.allowed, 'allowed', isFalse)
+    .having((d) => d.path, 'path', path)
     .having((d) => d.reason, 'reason', reason);
 
 Matcher _refused(String reason) =>
@@ -280,7 +287,7 @@ void main() {
             policy: _required,
             vpn: vpn,
           ),
-          _blocked(PathReason.pqUnavailable),
+          _refusedOn(InferencePath.tunnel, PathReason.pqUnavailable),
         );
       },
     );
@@ -318,7 +325,7 @@ void main() {
         );
         expect(
           _decide('https://api.example.com/v1', address, policy: _required),
-          _blocked(PathReason.pqUnavailable),
+          _refusedOn(InferencePath.publicTls, PathReason.pqUnavailable),
         );
       }
     });
@@ -338,7 +345,7 @@ void main() {
         policy: _required,
       );
       expect(no.withStale(true).toStatusJson(), {
-        'path': 'blocked',
+        'path': 'public_tls',
         'policy_satisfied': false,
         'reason': 'PQ_UNAVAILABLE',
         'policy_version': 3,
@@ -409,7 +416,11 @@ void main() {
         await store.markStale();
         expect(store.policy, _required);
         expect(store.stale, isTrue);
+        // A profile without a policy refreshes nothing: required stays.
         await store.apply(null);
+        expect(store.policy, _required);
+        expect(store.stale, isTrue);
+        await store.apply(QuantumPolicy.defaults);
         expect(store.policy, QuantumPolicy.defaults);
         expect(store.stale, isFalse);
 
@@ -424,6 +435,55 @@ void main() {
         expect(broken.stale, isTrue);
       },
     );
+  });
+
+  test('every load() caller waits for the cached policy', () async {
+    SharedPreferences.setMockInitialValues({
+      'pq.policy.v1': jsonEncode(_required.toJson()),
+    });
+    final store = QuantumPolicyStore();
+    final first = store.load();
+    await store.load();
+    expect(store.policy, _required, reason: 'a second caller ran on defaults');
+    await first;
+  });
+
+  test('startup model refresh is decided under the cached policy', () async {
+    SharedPreferences.setMockInitialValues({
+      'pq.policy.v1': jsonEncode(_required.toJson()),
+    });
+    final saver = ConnectionService(
+      client: MockClient((_) async => http.Response('{"data":[]}', 200)),
+    );
+    await saver.save(
+      provider: ConnectionProvider.openAi,
+      name: 'Hosted',
+      baseUrl: 'https://api.example.test/v1',
+      modelIds: const ['m'],
+      apiKey: 'sk-test',
+    );
+    // A fresh start: the policy cache has not been read yet.
+    final previous = PathServices.policy;
+    PathServices.policy = QuantumPolicyStore();
+    addTearDown(() => PathServices.policy = previous);
+    var dials = 0;
+    final service = ConnectionService(
+      client: PathSelectingClient(
+        context: PathServices.context,
+        resolve: (_) async => [_ip('203.0.113.30')],
+        connector: (a, p) {
+          dials++;
+          return Socket.startConnect(a, p);
+        },
+      ),
+    );
+    await service.load();
+    final id = service.connections.single.id;
+    for (var i = 0; i < 50 && service.isRefreshing(id); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(PathServices.policy.policy.isRequired, isTrue);
+    expect(dials, 0, reason: 'refreshed before the cached policy applied');
   });
 
   group('A1 transport', () {
@@ -834,7 +894,7 @@ void main() {
         );
         expect(dials, 0);
         expect(inference.lastPath!.toStatusJson(), {
-          'path': 'blocked',
+          'path': 'public_tls',
           'policy_satisfied': false,
           'reason': 'PQ_UNAVAILABLE',
           'policy_version': 3,
@@ -842,6 +902,113 @@ void main() {
         expect(inference.isGenerating, isFalse);
       },
     );
+
+    test('each turn records only its own path', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        request.response.headers.contentType = ContentType(
+          'text',
+          'event-stream',
+        );
+        request.response.write(
+          'data: ${jsonEncode({
+            'choices': [
+              {
+                'index': 0,
+                'delta': {'content': 'hi'},
+              },
+            ],
+          })}\n\ndata: [DONE]\n\n',
+        );
+        await request.response.close();
+      });
+      addTearDown(() => server.close(force: true));
+      final inference = NetworkInferenceService(
+        client: PathSelectingClient(
+          context: () => const PathContext(
+            policy: _required,
+            vpn: VpnPathState.unavailable,
+            pairedHosts: {},
+          ),
+          resolve: (host) async => host == 'api.example.test'
+              ? [_ip('203.0.113.20')]
+              : [InternetAddress.loopbackIPv4],
+        ),
+      );
+      final local = NetworkModelTarget(
+        nodeId: 'conn:2',
+        nodeName: 'Ollama',
+        host: '127.0.0.1',
+        port: server.port,
+        accessToken: '',
+        modelId: 'm',
+        modelName: 'm',
+        requiresAccessToken: false,
+        apiBase: Uri.parse('http://127.0.0.1:${server.port}/v1'),
+        isConnection: true,
+      );
+
+      // Turn 1: allowed.
+      final first = <PathDecision>[];
+      await inference
+          .generate(target: local, prompt: 'a', onPath: first.add)
+          .join();
+      expect(first.single.allowed, isTrue);
+
+      // Turn 2 fails before any request is decided: it records nothing,
+      // so it can never inherit turn 1's allow.
+      final second = <PathDecision>[];
+      await expectLater(
+        inference
+            .generate(
+              target: const NetworkModelTarget(
+                nodeId: 'conn:3',
+                nodeName: 'Keyless',
+                host: 'api.example.test',
+                port: 443,
+                accessToken: '',
+                modelId: 'm',
+                modelName: 'm',
+                apiBase: null,
+                isConnection: true,
+              ),
+              prompt: 'b',
+              onPath: second.add,
+            )
+            .join(),
+        throwsA(isA<NetworkInferenceException>()),
+      );
+      expect(second, isEmpty);
+
+      // Turn 3 is refused: it records the refusal.
+      final third = <PathDecision>[];
+      await expectLater(
+        inference
+            .generate(
+              target: NetworkModelTarget(
+                nodeId: 'conn:1',
+                nodeName: 'Hosted',
+                host: 'api.example.test',
+                port: 443,
+                accessToken: 'sk-test',
+                modelId: 'm',
+                modelName: 'm',
+                apiBase: Uri.parse('https://api.example.test/v1'),
+                isConnection: true,
+              ),
+              prompt: 'c',
+              onPath: third.add,
+            )
+            .join(),
+        throwsA(isA<NetworkInferenceException>()),
+      );
+      expect(third.single.toStatusJson(), {
+        'path': 'public_tls',
+        'policy_satisfied': false,
+        'reason': 'PQ_UNAVAILABLE',
+        'policy_version': 3,
+      });
+    });
 
     test('a local stream reports local_plaintext', () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -963,6 +1130,24 @@ void main() {
         ),
         isTrue,
       );
+      // This device is local_plaintext even over https (A2).
+      for (final base in [
+        'https://127.0.0.1:8443/v1',
+        'https://[::1]/v1',
+        'https://[::ffff:127.0.0.1]/v1',
+        'https://0.0.0.0/v1',
+        'https://localhost/v1',
+        'https://proxy.localhost/v1',
+      ]) {
+        expect(
+          ConnectionService.sendsApiKey(
+            ConnectionProvider.openAi,
+            Uri.parse(base),
+          ),
+          isFalse,
+          reason: base,
+        );
+      }
     });
 
     test('moving a connection to another origin drops its key', () async {

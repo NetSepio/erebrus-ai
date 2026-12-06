@@ -60,9 +60,9 @@ makes no outbound model requests, so it has no path to report.
 
 | Work order | Change |
 |---|---|
-| A1 | `selectPath` (`lib/services/path/quantum_path.dart`) implements the table. `PathSelectingClient` resolves the host once, decides on each answer, dials only an allowed address (falling back across allowed answers like any client), never pools connections, re-decides every redirect and refuses an https→http one, and verifies TLS against the URL host. It is the default client for all three call sites in inventory 1. Policy comes from `quantum_policy` in `GET /api/v2/account/profile`, cached across restarts, with `POLICY_STALE` when a refresh fails. `revalidate()` ends open streams whose path changed when the policy or paired set changes. |
-| A2 | The local server listens on loopback unless the user picks an interface ("Listen on" in Settings → Local server); it never binds all interfaces, and mDNS is advertised only when it listens on a network. Hosted-provider keys are sent over https only. A saved key is dropped when its connection moves to another origin. |
-| A3 | `ChatMessage.pathStatus` (`path_status` in storage): `{path, policy_satisfied, reason, policy_version}` for the connection the answer used, or the refusal. The one-paragraph claim boundary is in `docs/ARCHITECTURE.md`. |
+| A1 | `selectPath` (`lib/services/path/quantum_path.dart`) implements the table. `PathSelectingClient` resolves the host once, decides on each answer, dials only an allowed address (falling back across allowed answers like any client), never pools connections, re-decides every redirect and refuses an https→http one, and verifies TLS against the URL host. It is the default client for all three call sites in inventory 1. Policy comes from `quantum_policy` in `GET /api/v2/account/profile`, cached across restarts and loaded before the first request (the startup model refresh included), with `POLICY_STALE` when a refresh fails or the profile omits the policy. `revalidate()` ends open streams whose path changed when the policy or paired set changes. |
+| A2 | The local server listens on loopback unless the user picks an interface ("Listen on" in Settings → Local server); it never binds all interfaces, and mDNS is advertised only when it listens on a network. Hosted-provider keys are sent over https only, and never to this device (`localhost`, `*.localhost`, a loopback or local address), which is `local_plaintext` even over https. A saved key is dropped when its connection moves to another origin. Settings and the sidebar say "Serving on this device only" unless the server listens on a network. |
+| A3 | `ChatMessage.pathStatus` (`path_status` in storage): `{path, policy_satisfied, reason, policy_version}` for the connection the answer used, or the refusal, taken from that turn's own decision (never from another request on the shared client). The one-paragraph claim boundary is in `docs/ARCHITECTURE.md`. |
 
 "Paired" means a saved, enabled connection's `host:port`. An mDNS-discovered
 node that is not saved is refused with `NOT_PAIRED`, and its token is not sent.
@@ -91,7 +91,8 @@ node that is not saved is refused with `NOT_PAIRED`, and its token is not sent.
 2. "Serve on local network" listens on this device only until a network is
    chosen under "Listen on".
 3. A connection to a public `http://` server is refused (`INSECURE_TRANSPORT`).
-4. A hosted provider configured with an `http://` base URL gets no API key.
+4. A hosted provider configured with an `http://` base URL, or pointed at this
+   device, gets no API key.
 
 ## Separate issues (not on this branch)
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -83,10 +84,19 @@ class ConnectionService extends ChangeNotifier {
         pairingKey(connection.apiBase.host, effectivePort(connection.apiBase)),
   };
 
-  /// A hosted provider's key (OpenAI, Anthropic, OpenRouter) goes over https
-  /// only, so it can never reach a plaintext destination (A2).
-  static bool sendsApiKey(ConnectionProvider provider, Uri base) =>
-      !provider.requiresApiKey || base.scheme.toLowerCase() == 'https';
+  /// A hosted provider's key (OpenAI, Anthropic, OpenRouter) goes only to an
+  /// https host that is not this device. Plain http, and this device even
+  /// over https, are `local_plaintext` or worse, which A2 rules out for a
+  /// third-party key. A name that resolves to loopback only through a hosts
+  /// file is not caught here.
+  static bool sendsApiKey(ConnectionProvider provider, Uri base) {
+    if (!provider.requiresApiKey) return true;
+    if (base.scheme.toLowerCase() != 'https') return false;
+    final host = base.host.toLowerCase();
+    if (host == 'localhost' || host.endsWith('.localhost')) return false;
+    final literal = InternetAddress.tryParse(host);
+    return literal == null || !isThisDevice(literal);
+  }
 
   String _apiKeyFor(ModelConnection connection) =>
       sendsApiKey(connection.provider, connection.apiBase)
@@ -115,7 +125,17 @@ class ConnectionService extends ChangeNotifier {
           ),
   ];
 
+  /// Re-decides open requests to model servers (A1): ends any whose path the
+  /// current policy or paired set no longer allows.
+  void revalidatePaths() {
+    final client = _client;
+    if (client is PathSelectingClient) client.revalidate();
+  }
+
   Future<void> load() async {
+    // load() refreshes every enabled connection: the cached workspace policy
+    // must be in force before the first of those requests is decided.
+    await PathServices.policy.load();
     try {
       final preferences = await SharedPreferences.getInstance();
       final raw = preferences.getString(_storageKey);

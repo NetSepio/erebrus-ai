@@ -46,19 +46,21 @@ Future<void> main() async {
   await ImportedModelService.instance.load();
   await TranscriptionSessionRepository.instance.load();
   await VoicePreferences.instance.load();
-  await ConnectionService.instance.load();
-  await WebTools.instance.load();
 
   // Erebrus Quantum (docs/PQ_PLAN.md A1): enforce the cached workspace policy
-  // from the first request, and re-decide open model connections when it
-  // changes or the paired set changes.
+  // from the first request (ConnectionService.load() refreshes model lists),
+  // and re-decide open model connections when it changes or the paired set
+  // changes.
   await PathServices.policy.load();
-  PathServices.policy.addListener(
+  for (final revalidate in [
     NetworkInferenceService.instance.revalidatePaths,
-  );
-  ConnectionService.instance.addListener(
-    NetworkInferenceService.instance.revalidatePaths,
-  );
+    ConnectionService.instance.revalidatePaths,
+  ]) {
+    PathServices.policy.addListener(revalidate);
+    ConnectionService.instance.addListener(revalidate);
+  }
+  await ConnectionService.instance.load();
+  await WebTools.instance.load();
 
   final auth = WalletAuthController();
   final orgState = OrgState(auth: auth);

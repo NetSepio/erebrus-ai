@@ -154,6 +154,15 @@ class LocalServerService extends ChangeNotifier {
   bool get reachableFromNetwork =>
       _boundAddress != null && !_boundAddress!.isLoopback;
 
+  /// Status text for a running server. It names the reach the bind actually
+  /// gives: the default is this device only, with no mDNS advertisement.
+  String get servingLabel =>
+      reachableFromNetwork ? 'Serving on LAN' : 'Serving on this device only';
+
+  /// `PORT n · MDNS ON|OFF` for a running server.
+  String get portLabel =>
+      'PORT $_port · MDNS ${reachableFromNetwork ? 'ON' : 'OFF'}';
+
   /// The user's choice: an interface address, or null for this device only.
   Future<String?> chosenBindAddress() async {
     final value = (await SharedPreferences.getInstance()).getString(

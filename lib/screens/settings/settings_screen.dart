@@ -794,10 +794,10 @@ List<Widget> _serverSection(BuildContext context) {
       title: 'Sharing',
       children: [
         SettingItem(
-          title: mobile ? 'Serve while app is open' : 'Serve on local network',
+          title: mobile ? 'Serve while app is open' : 'Serve models',
           description: mobile
-              ? 'Other devices can use this phone’s models'
-              : 'Publish _erebrusai._tcp so other devices find this node',
+              ? 'Other devices can use this phone’s models once “Listen on” is set to a network'
+              : 'Runs the local API. Other devices can reach it, and find it over mDNS (_erebrusai._tcp), only when “Listen on” is set to a network',
           control: EreToggle(value: app.serving, onChanged: app.setServing),
         ),
         const _BindAddressRow(),

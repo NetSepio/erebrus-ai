@@ -11,6 +11,10 @@ import 'path/quantum_path.dart';
 import 'tools/agent_tools.dart';
 import 'tools/web_tools.dart';
 
+/// Receives the path decision for each request a generation sends or is
+/// refused (docs/PQ_PLAN.md A3).
+typedef PathListener = void Function(PathDecision decision);
+
 class NetworkInferenceException implements Exception {
   const NetworkInferenceException(this.message, {this.code});
 
@@ -76,8 +80,9 @@ class NetworkInferenceService extends ChangeNotifier {
     double topP = 0.9,
     double repeatPenalty = 1.1,
     List<String> stop = const [],
+    PathListener? onPath,
   }) async* {
-    _begin(target);
+    _begin(target, onPath);
     try {
       final body = _requestBody(
         target: target,
@@ -125,8 +130,9 @@ class NetworkInferenceService extends ChangeNotifier {
     double topP = 0.9,
     double repeatPenalty = 1.1,
     List<String> stop = const [],
+    PathListener? onPath,
   }) async* {
-    _begin(target);
+    _begin(target, onPath);
     try {
       final byName = {for (final tool in tools) tool.name: tool};
       final messages = <Map<String, Object?>>[
@@ -259,7 +265,7 @@ class NetworkInferenceService extends ChangeNotifier {
     }
   }
 
-  void _begin(NetworkModelTarget target) {
+  void _begin(NetworkModelTarget target, PathListener? onPath) {
     if (_isGenerating) {
       throw const NetworkInferenceException(
         'Another network response is already being generated.',
@@ -274,13 +280,24 @@ class NetworkInferenceService extends ChangeNotifier {
     }
     final client = _client;
     if (client is PathSelectingClient) client.resetLastDecision();
+    _onPath = onPath;
     _isGenerating = true;
     notifyListeners();
   }
 
   void _end() {
+    _onPath = null;
     _isGenerating = false;
     notifyListeners();
+  }
+
+  /// Told the path of each request this generation sends or is refused.
+  PathListener? _onPath;
+
+  void _reportPath() {
+    final client = _client;
+    final decision = client is PathSelectingClient ? client.lastDecision : null;
+    if (decision != null) _onPath?.call(decision);
   }
 
   Map<String, Object?> _requestBody({
@@ -352,6 +369,7 @@ class NetworkInferenceService extends ChangeNotifier {
   ) async* {
     try {
       final response = await _sendWithRetry(target, body);
+      _reportPath();
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final text = await response.stream.bytesToString();
         final serverMsg = _errorMessage(text);
@@ -405,6 +423,7 @@ class NetworkInferenceService extends ChangeNotifier {
       rethrow;
     } on PathBlockedException catch (blocked) {
       // Refused before any byte was sent.
+      _onPath?.call(blocked.decision);
       throw NetworkInferenceException(blocked.message, code: blocked.reason);
     } on Object catch (error) {
       final errorStr = error.toString();
