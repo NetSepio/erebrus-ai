@@ -217,6 +217,7 @@ class ChatService extends ChangeNotifier {
     final raw = StringBuffer();
     assistant.activity.clear();
     assistant.sources.clear();
+    assistant.pathStatus = null;
     try {
       final tools = webTools ? availableAgentTools() : const <AgentTool>[];
       final target = networkNodeId.isEmpty
@@ -258,6 +259,11 @@ class ChatService extends ChangeNotifier {
     assistant.meta = networkNodeId.isEmpty
         ? 'LOCAL'
         : 'NETWORK · ${networkSourceName(networkNodeId) ?? 'LAN NODE'}';
+    // The path the request actually took, or why it was refused (A3).
+    if (networkNodeId.isNotEmpty) {
+      assistant.pathStatus = NetworkInferenceService.instance.lastPath
+          ?.toStatusJson();
+    }
     notifyListeners();
     await _persist(sid);
   }
@@ -590,6 +596,7 @@ class ChatMessage {
     this.truncated = false,
     List<ToolActivity>? activity,
     List<SourceRef>? sources,
+    this.pathStatus,
   }) : activity = activity ?? [],
        sources = sources ?? [];
 
@@ -606,6 +613,11 @@ class ChatMessage {
 
   /// Web pages cited by the answer, numbered to match its [n] references.
   final List<SourceRef> sources;
+
+  /// For a network answer: `{path, policy_satisfied, reason, policy_version}`
+  /// for the connection the request used, or for the refusal (docs/PQ_PLAN.md
+  /// A3). Connection evidence from this client, not attestation of the host.
+  Map<String, Object?>? pathStatus;
 
   ChatMessage.user(String text)
     : this(id: const Uuid().v4(), isUser: true, text: text);
@@ -631,6 +643,7 @@ class ChatMessage {
       for (final item in json['sources'] as List? ?? const [])
         if (item is Map) SourceRef.fromJson(item.cast<String, dynamic>()),
     ],
+    pathStatus: (json['path_status'] as Map?)?.cast<String, Object?>(),
   );
 
   Map<String, dynamic> toJson() => {
@@ -645,6 +658,7 @@ class ChatMessage {
       'activity': activity.map((step) => step.toJson()).toList(),
     if (sources.isNotEmpty)
       'sources': sources.map((source) => source.toJson()).toList(),
+    if (pathStatus != null) 'path_status': pathStatus,
   };
 }
 

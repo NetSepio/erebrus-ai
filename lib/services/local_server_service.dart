@@ -89,6 +89,29 @@ Future<String> loadOrCreateLocalServerApiKey({
   return key;
 }
 
+/// The address the local server listens on (docs/PQ_PLAN.md A2): loopback,
+/// unless the user chose one of this device's interface addresses and that
+/// address is still present. Never all interfaces.
+InternetAddress resolveLocalServerBind(
+  String? chosen,
+  Iterable<InternetAddress> interfaceAddresses,
+) {
+  final wanted = chosen == null ? null : InternetAddress.tryParse(chosen);
+  if (wanted == null || wanted.isLoopback) return InternetAddress.loopbackIPv4;
+  for (final address in interfaceAddresses) {
+    if (address.address == wanted.address) return address;
+  }
+  return InternetAddress.loopbackIPv4;
+}
+
+/// One choice for "Listen on" in settings.
+class LocalServerInterface {
+  const LocalServerInterface({required this.name, required this.address});
+
+  final String name;
+  final String address;
+}
+
 /// A real OpenAI-compatible HTTP server that runs on the device.
 ///
 /// This is the concrete replacement for the mocked "serving on LAN" state.
@@ -109,12 +132,71 @@ class LocalServerService extends ChangeNotifier {
   String? _baseUrl;
   MdnsNodeIdentity? _identity;
   int _port = 11434;
+  InternetAddress? _boundAddress;
+  bool _bindFellBack = false;
+
+  static const bindPreferenceKey = 'local_server_bind_address';
 
   /// Whether the server is currently accepting connections.
   bool get isRunning => _server != null;
 
   /// The port the server is listening on, or the default if not running.
   int get port => _port;
+
+  /// The address it listens on while running.
+  InternetAddress? get boundAddress => _boundAddress;
+
+  /// The chosen interface address was not on this device at start, so the
+  /// server listens on loopback only.
+  bool get bindFellBack => _bindFellBack;
+
+  /// Listening where other devices can reach it.
+  bool get reachableFromNetwork =>
+      _boundAddress != null && !_boundAddress!.isLoopback;
+
+  /// The user's choice: an interface address, or null for this device only.
+  Future<String?> chosenBindAddress() async {
+    final value = (await SharedPreferences.getInstance()).getString(
+      bindPreferenceKey,
+    );
+    return (value == null || value.isEmpty) ? null : value;
+  }
+
+  /// Saves the choice (null: this device only) and restarts a running
+  /// server on it.
+  Future<void> setBindAddress(String? address) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (address == null || address.isEmpty) {
+      await prefs.remove(bindPreferenceKey);
+    } else {
+      await prefs.setString(bindPreferenceKey, address);
+    }
+    notifyListeners();
+    if (isRunning) {
+      final port = _port;
+      await stop();
+      await start(port: port);
+    }
+  }
+
+  /// IPv4 addresses on this device's network interfaces, for "Listen on".
+  static Future<List<LocalServerInterface>> availableInterfaces() async {
+    final out = <LocalServerInterface>[];
+    try {
+      for (final iface in await NetworkInterface.list(
+        includeLoopback: false,
+        type: InternetAddressType.IPv4,
+      )) {
+        for (final addr in iface.addresses) {
+          if (addr.isLoopback) continue;
+          out.add(LocalServerInterface(name: iface.name, address: addr.address));
+        }
+      }
+    } catch (e) {
+      debugPrint('[Server] interface list failed: $e');
+    }
+    return out;
+  }
 
   /// The API key clients must send in the `Authorization` header.
   Future<String> get apiKey async {
@@ -170,20 +252,25 @@ class LocalServerService extends ChangeNotifier {
         'ere_lan_${const Uuid().v4().replaceAll('-', '').substring(0, 24)}';
     _identity = await loadMdnsNodeIdentity();
     try {
-      _server = await shelf_io.serve(
-        _handler,
-        InternetAddress.anyIPv4,
-        port,
-        shared: true,
+      final chosen = await chosenBindAddress();
+      final interfaces = await availableInterfaces();
+      final bind = resolveLocalServerBind(
+        chosen,
+        interfaces.map((i) => InternetAddress(i.address)),
       );
-      _baseUrl = await _guessUrl(port);
-      await _startBroadcast(port);
+      _bindFellBack = chosen != null && bind.isLoopback;
+      _server = await shelf_io.serve(_handler, bind, port, shared: true);
+      _boundAddress = bind;
+      _baseUrl = Uri(scheme: 'http', host: bind.address, port: port).toString();
+      // Advertise only when another device could connect.
+      if (!bind.isLoopback) await _startBroadcast(port);
       notifyListeners();
       debugPrint('[Server] listening on $baseUrl');
     } catch (e) {
       debugPrint('[Server] could not start: $e');
       _server = null;
       _baseUrl = null;
+      _boundAddress = null;
       _lanAccessToken = null;
       rethrow;
     }
@@ -196,6 +283,7 @@ class LocalServerService extends ChangeNotifier {
     await _server?.close();
     _server = null;
     _baseUrl = null;
+    _boundAddress = null;
     _lanAccessToken = null;
     notifyListeners();
   }
@@ -530,26 +618,6 @@ class LocalServerService extends ChangeNotifier {
     } catch (e) {
       debugPrint('[mDNS] broadcast failed: $e');
     }
-  }
-
-  Future<String> _guessUrl(int port) async {
-    String host = '127.0.0.1';
-    try {
-      for (final iface in await NetworkInterface.list(
-        includeLoopback: false,
-        type: InternetAddressType.IPv4,
-      )) {
-        for (final addr in iface.addresses) {
-          if (!addr.isLoopback && !addr.address.startsWith('169.254')) {
-            host = addr.address;
-            break;
-          }
-        }
-      }
-    } catch (e) {
-      debugPrint('[Server] could not guess LAN IP: $e');
-    }
-    return 'http://$host:$port';
   }
 
   static Response _jsonResponse(Object body, {int status = 200}) => Response(

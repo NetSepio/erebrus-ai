@@ -21,6 +21,7 @@ import 'social_login.dart';
 import 'solana_mobile_wallet.dart';
 import 'user_org_invite.dart';
 import 'user_profile.dart';
+import '../services/path/path_services.dart';
 
 const kSessionExpiredMessage = 'Your session expired. Please sign in again.';
 const kAccountSuspendedMessage =
@@ -793,12 +794,15 @@ class WalletAuthController extends ChangeNotifier {
       final updated = await _authClient.fetchProfile(token);
       if (generation != sessions.generation || !isAuthenticated) return;
       userProfile = updated;
+      await PathServices.policy.apply(updated.quantumPolicy);
     } on AuthException catch (e) {
       if (generation != sessions.generation) return;
       profileError = e.message;
+      await PathServices.policy.markStale();
     } catch (e) {
       if (generation != sessions.generation) return;
       profileError = e.toString();
+      await PathServices.policy.markStale();
     } finally {
       isLoadingProfile = false;
       notifyListeners();

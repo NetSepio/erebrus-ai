@@ -800,6 +800,7 @@ List<Widget> _serverSection(BuildContext context) {
               : 'Publish _erebrusai._tcp so other devices find this node',
           control: EreToggle(value: app.serving, onChanged: app.setServing),
         ),
+        const _BindAddressRow(),
         SettingItem(
           title: 'Server port',
           description:
@@ -1796,6 +1797,67 @@ String _initials(String name) {
   }
   final word = parts.first;
   return word.substring(0, word.length >= 2 ? 2 : 1).toUpperCase();
+}
+
+/// Where the local server listens (docs/PQ_PLAN.md A2): this device only by
+/// default, or one network interface the user picks. Never all interfaces.
+class _BindAddressRow extends StatefulWidget {
+  const _BindAddressRow();
+
+  @override
+  State<_BindAddressRow> createState() => _BindAddressRowState();
+}
+
+class _BindAddressRowState extends State<_BindAddressRow> {
+  static const _thisDevice = '';
+  late Future<(String?, List<LocalServerInterface>)> _load = _read();
+
+  Future<(String?, List<LocalServerInterface>)> _read() async => (
+    await LocalServerService.instance.chosenBindAddress(),
+    await LocalServerService.availableInterfaces(),
+  );
+
+  Future<void> _choose(String value) async {
+    await LocalServerService.instance.setBindAddress(
+      value == _thisDevice ? null : value,
+    );
+    if (mounted) setState(() => _load = _read());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: LocalServerService.instance,
+      builder: (context, _) => FutureBuilder(
+        future: _load,
+        builder: (context, snapshot) {
+          final chosen = snapshot.data?.$1;
+          final interfaces = snapshot.data?.$2 ?? const [];
+          final server = LocalServerService.instance;
+          final missing =
+              chosen != null && !interfaces.any((i) => i.address == chosen);
+          return SettingItem(
+            title: 'Listen on',
+            description: missing || server.bindFellBack
+                ? '$chosen is not on this device now, so only apps on this device can connect.'
+                : chosen == null
+                ? 'Only apps on this device can connect. Pick a network so other devices can.'
+                : 'Devices on this network can connect with the API key.',
+            control: EreSelect<String>(
+              value: chosen ?? _thisDevice,
+              onChanged: snapshot.hasData ? _choose : null,
+              options: [
+                const SelectOption(_thisDevice, 'This device only'),
+                for (final i in interfaces)
+                  SelectOption(i.address, '${i.address} · ${i.name}'),
+                if (missing) SelectOption(chosen, '$chosen · not present'),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
 }
 
 class _ApiKeyRow extends StatelessWidget {

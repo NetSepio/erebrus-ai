@@ -24,6 +24,8 @@ import 'services/voice_preferences.dart';
 import 'services/connection_service.dart';
 import 'services/persona_service.dart';
 import 'services/power_service.dart';
+import 'services/network_inference_service.dart';
+import 'services/path/path_services.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -46,6 +48,17 @@ Future<void> main() async {
   await VoicePreferences.instance.load();
   await ConnectionService.instance.load();
   await WebTools.instance.load();
+
+  // Erebrus Quantum (docs/PQ_PLAN.md A1): enforce the cached workspace policy
+  // from the first request, and re-decide open model connections when it
+  // changes or the paired set changes.
+  await PathServices.policy.load();
+  PathServices.policy.addListener(
+    NetworkInferenceService.instance.revalidatePaths,
+  );
+  ConnectionService.instance.addListener(
+    NetworkInferenceService.instance.revalidatePaths,
+  );
 
   final auth = WalletAuthController();
   final orgState = OrgState(auth: auth);

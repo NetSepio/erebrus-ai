@@ -5,13 +5,19 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'node_discovery_service.dart';
+import 'path/path_selecting_client.dart';
+import 'path/path_services.dart';
+import 'path/quantum_path.dart';
 import 'tools/agent_tools.dart';
 import 'tools/web_tools.dart';
 
 class NetworkInferenceException implements Exception {
-  const NetworkInferenceException(this.message);
+  const NetworkInferenceException(this.message, {this.code});
 
   final String message;
+
+  /// A C5 reason code when the path selector refused the request.
+  final String? code;
 
   @override
   String toString() => message;
@@ -29,8 +35,12 @@ class NetworkChatTurn {
 /// from a user-configured connection (llama.cpp, Ollama, OpenAI, …).
 class NetworkInferenceService extends ChangeNotifier {
   NetworkInferenceService({http.Client? client})
-    : _client = client ?? http.Client(),
+    : _client = client ?? _pathClient(),
       _ownsClient = client == null;
+
+  /// Every request decides its path first (docs/PQ_PLAN.md A1).
+  static http.Client _pathClient() =>
+      PathSelectingClient(context: PathServices.context);
 
   static final NetworkInferenceService _instance = NetworkInferenceService();
   static NetworkInferenceService get instance => _instance;
@@ -40,6 +50,21 @@ class NetworkInferenceService extends ChangeNotifier {
   bool _isGenerating = false;
 
   bool get isGenerating => _isGenerating;
+
+  /// The path decision for the connection the latest request used (or the
+  /// refusal), for agent-readable status (A3). Null when this service's
+  /// client does not select paths.
+  PathDecision? get lastPath {
+    final client = _client;
+    return client is PathSelectingClient ? client.lastDecision : null;
+  }
+
+  /// Re-decides open connections after the policy or tunnel changed, and
+  /// ends any whose path is no longer the one decided.
+  void revalidatePaths() {
+    final client = _client;
+    if (client is PathSelectingClient) client.revalidate();
+  }
 
   Stream<String> generate({
     required NetworkModelTarget target,
@@ -241,10 +266,14 @@ class NetworkInferenceService extends ChangeNotifier {
       );
     }
     if (target.requiresAccessToken && target.accessToken.isEmpty) {
-      throw const NetworkInferenceException(
-        'This node was discovered without a LAN access token. Update Erebrus AI on the serving device, restart LAN sharing, then rescan.',
+      throw NetworkInferenceException(
+        target.isConnection
+            ? 'Add an API key for ${target.nodeName} in Settings → Connections. Keys for hosted providers are sent over https only.'
+            : 'This node was discovered without a LAN access token. Update Erebrus AI on the serving device, restart LAN sharing, then rescan.',
       );
     }
+    final client = _client;
+    if (client is PathSelectingClient) client.resetLastDecision();
     _isGenerating = true;
     notifyListeners();
   }
@@ -374,6 +403,9 @@ class NetworkInferenceService extends ChangeNotifier {
       }
     } on NetworkInferenceException {
       rethrow;
+    } on PathBlockedException catch (blocked) {
+      // Refused before any byte was sent.
+      throw NetworkInferenceException(blocked.message, code: blocked.reason);
     } on Object catch (error) {
       final errorStr = error.toString();
       if (errorStr.contains('Connection closed before full header') ||
@@ -396,7 +428,7 @@ class NetworkInferenceService extends ChangeNotifier {
   Future<void> cancel() async {
     if (!_isGenerating) return;
     _client.close();
-    if (_ownsClient) _client = http.Client();
+    if (_ownsClient) _client = _pathClient();
     _isGenerating = false;
     notifyListeners();
   }
