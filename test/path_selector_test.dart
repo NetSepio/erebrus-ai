@@ -518,6 +518,44 @@ void main() {
       policyStale: stale,
     );
 
+    test('a hosted key is withheld when a name resolves to this device', () async {
+      final client = PathSelectingClient(
+        context: () => ctx(),
+        resolve: (_) async => [InternetAddress.loopbackIPv4],
+      );
+      final request = http.Request(
+        'GET',
+        Uri.parse('http://models.example.test:${server.port}/v1'),
+      )
+        ..headers['authorization'] = 'Bearer sk-live'
+        ..headers[PathSelectingClient.hostedCredentialHeader] = '1';
+      final response = await client.send(request);
+      await response.stream.drain<void>();
+      expect(response.statusCode, 200);
+      expect(seen.single.headers.value('authorization'), isNull);
+      expect(
+        seen.single.headers.value(PathSelectingClient.hostedCredentialHeader),
+        isNull,
+      );
+      expect(client.lastDecision!.path, InferencePath.localPlaintext);
+      client.close();
+    });
+
+    test('a pairing key still reaches this device', () async {
+      final client = PathSelectingClient(
+        context: () => ctx(),
+        resolve: (_) async => [InternetAddress.loopbackIPv4],
+      );
+      final request = http.Request(
+        'GET',
+        Uri.parse('http://models.example.test:${server.port}/v1'),
+      )..headers['authorization'] = 'Bearer ere_sk_node';
+      final response = await client.send(request);
+      await response.stream.drain<void>();
+      expect(seen.single.headers.value('authorization'), 'Bearer ere_sk_node');
+      client.close();
+    });
+
     test('loopback works offline with no TLS and records the path', () async {
       final client = PathSelectingClient(context: () => ctx(policy: _required));
       final r = await client.get(

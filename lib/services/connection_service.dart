@@ -84,11 +84,11 @@ class ConnectionService extends ChangeNotifier {
         pairingKey(connection.apiBase.host, effectivePort(connection.apiBase)),
   };
 
-  /// A hosted provider's key (OpenAI, Anthropic, OpenRouter) goes only to an
-  /// https host that is not this device. Plain http, and this device even
-  /// over https, are `local_plaintext` or worse, which A2 rules out for a
-  /// third-party key. A name that resolves to loopback only through a hosts
-  /// file is not caught here.
+  /// A hosted provider's key (OpenAI, Anthropic, OpenRouter) is not attached
+  /// to a URL that is already plaintext or a literal address of this device.
+  /// A name that only resolves to this device is caught later: the request
+  /// is marked and [PathSelectingClient] drops the key when the path is
+  /// `local_plaintext`.
   static bool sendsApiKey(ConnectionProvider provider, Uri base) {
     if (!provider.requiresApiKey) return true;
     if (base.scheme.toLowerCase() != 'https') return false;
@@ -339,8 +339,14 @@ class ConnectionService extends ChangeNotifier {
         ConnectionProvider.anthropic => {
           'x-api-key': apiKey,
           'anthropic-version': '2023-06-01',
+          if (provider.requiresApiKey)
+            PathSelectingClient.hostedCredentialHeader: '1',
         },
-        _ => {'authorization': 'Bearer $apiKey'},
+        _ => {
+          'authorization': 'Bearer $apiKey',
+          if (provider.requiresApiKey)
+            PathSelectingClient.hostedCredentialHeader: '1',
+        },
       },
     ..._providerHeaders(provider),
   };

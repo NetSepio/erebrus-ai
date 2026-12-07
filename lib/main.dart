@@ -58,6 +58,7 @@ Future<void> main() async {
   ]) {
     PathServices.policy.addListener(revalidate);
     ConnectionService.instance.addListener(revalidate);
+    PathServices.vpnChanges.addListener(revalidate);
   }
   await ConnectionService.instance.load();
   await WebTools.instance.load();

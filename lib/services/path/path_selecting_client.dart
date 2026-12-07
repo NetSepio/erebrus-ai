@@ -69,6 +69,11 @@ class PathBlockedException implements Exception {
 ///
 /// TLS is verified against the URL's host name, as a normal client would.
 class PathSelectingClient extends http.BaseClient {
+  /// Marks `authorization` / `x-api-key` as a hosted provider key. Removed,
+  /// together with those headers, when the dialled address is this device.
+  /// Never sent on the wire.
+  static const hostedCredentialHeader = 'x-erebrus-hosted-credential';
+
   PathSelectingClient({
     required this._context,
     AddressResolver? resolve,
@@ -253,6 +258,14 @@ class PathSelectingClient extends http.BaseClient {
                 ..path = decision.path
                 ..socket = socket;
               _lastDecision = decision;
+              // A2: a third-party model key must not reach local_plaintext.
+              // A pairing credential has no marker and is left in place.
+              if (decision.path == InferencePath.localPlaintext &&
+                  request.headers.containsKey(hostedCredentialHeader)) {
+                request.headers.remove('authorization');
+                request.headers.remove('x-api-key');
+              }
+              request.headers.remove(hostedCredentialHeader);
               if (!secure) return socket;
               // TLS is verified against the URL host, never the IP. A TLS
               // failure is final: it does not fall back to another address.

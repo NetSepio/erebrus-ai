@@ -347,6 +347,9 @@ class NetworkInferenceService extends ChangeNotifier {
         ..body = jsonEncode(body);
       if (target.accessToken.isNotEmpty) {
         request.headers['authorization'] = 'Bearer ${target.accessToken}';
+        if (target.requiresAccessToken) {
+          request.headers[PathSelectingClient.hostedCredentialHeader] = '1';
+        }
       }
       return request;
     }

@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import 'local_server_service.dart';
+
 /// Handles keeping the device awake and running a foreground service while
 /// Erebrus AI is downloading models or serving on the local network.
 ///
@@ -139,15 +141,12 @@ class PowerService {
         debugPrint('[Power] could not disable wake lock: $error');
       }
     } else {
-      await _updateOrStart('Serving on LAN');
+      await _updateOrStart(LocalServerService.instance.servingLabel);
     }
   }
 
   /// Call when the local node serving state changes.
-  Future<void> setServing(
-    bool serving, {
-    String label = 'Serving on LAN',
-  }) async {
+  Future<void> setServing(bool serving, {String? label}) async {
     _serving = serving;
     if (serving) {
       try {
@@ -155,7 +154,7 @@ class PowerService {
       } on Object catch (error) {
         debugPrint('[Power] could not enable wake lock: $error');
       }
-      await _updateOrStart(label);
+      await _updateOrStart(label ?? LocalServerService.instance.servingLabel);
     } else if (_activeDownloads == 0) {
       await _stop();
       try {
