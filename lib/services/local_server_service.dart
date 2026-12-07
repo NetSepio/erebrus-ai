@@ -294,6 +294,7 @@ class LocalServerService extends ChangeNotifier {
     _baseUrl = null;
     _boundAddress = null;
     _lanAccessToken = null;
+    _bindFellBack = false;
     notifyListeners();
   }
 

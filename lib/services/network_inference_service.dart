@@ -347,7 +347,9 @@ class NetworkInferenceService extends ChangeNotifier {
         ..body = jsonEncode(body);
       if (target.accessToken.isNotEmpty) {
         request.headers['authorization'] = 'Bearer ${target.accessToken}';
-        if (target.requiresAccessToken) {
+        // Only a hosted provider key is marked. A discovered node's LAN
+        // token also has requiresAccessToken, and must still be sent.
+        if (target.isConnection && target.requiresAccessToken) {
           request.headers[PathSelectingClient.hostedCredentialHeader] = '1';
         }
       }

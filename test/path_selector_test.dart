@@ -518,28 +518,32 @@ void main() {
       policyStale: stale,
     );
 
-    test('a hosted key is withheld when a name resolves to this device', () async {
-      final client = PathSelectingClient(
-        context: () => ctx(),
-        resolve: (_) async => [InternetAddress.loopbackIPv4],
-      );
-      final request = http.Request(
-        'GET',
-        Uri.parse('http://models.example.test:${server.port}/v1'),
-      )
-        ..headers['authorization'] = 'Bearer sk-live'
-        ..headers[PathSelectingClient.hostedCredentialHeader] = '1';
-      final response = await client.send(request);
-      await response.stream.drain<void>();
-      expect(response.statusCode, 200);
-      expect(seen.single.headers.value('authorization'), isNull);
-      expect(
-        seen.single.headers.value(PathSelectingClient.hostedCredentialHeader),
-        isNull,
-      );
-      expect(client.lastDecision!.path, InferencePath.localPlaintext);
-      client.close();
-    });
+    test(
+      'a hosted key is withheld when a name resolves to this device',
+      () async {
+        final client = PathSelectingClient(
+          context: () => ctx(),
+          resolve: (_) async => [InternetAddress.loopbackIPv4],
+        );
+        final request =
+            http.Request(
+                'GET',
+                Uri.parse('http://models.example.test:${server.port}/v1'),
+              )
+              ..headers['authorization'] = 'Bearer sk-live'
+              ..headers[PathSelectingClient.hostedCredentialHeader] = '1';
+        final response = await client.send(request);
+        await response.stream.drain<void>();
+        expect(response.statusCode, 200);
+        expect(seen.single.headers.value('authorization'), isNull);
+        expect(
+          seen.single.headers.value(PathSelectingClient.hostedCredentialHeader),
+          isNull,
+        );
+        expect(client.lastDecision!.path, InferencePath.localPlaintext);
+        client.close();
+      },
+    );
 
     test('a pairing key still reaches this device', () async {
       final client = PathSelectingClient(
@@ -553,6 +557,54 @@ void main() {
       final response = await client.send(request);
       await response.stream.drain<void>();
       expect(seen.single.headers.value('authorization'), 'Bearer ere_sk_node');
+      client.close();
+    });
+
+    test('a TCP refusal tries the next allowed address', () async {
+      var dials = 0;
+      final client = PathSelectingClient(
+        context: () => ctx(paired: {'model.lan:${server.port}'}),
+        resolve: (_) async => [_ip('192.168.50.7'), _ip('192.168.50.8')],
+        connector: (address, port) {
+          dials++;
+          if (address.address == '192.168.50.7') {
+            throw SocketException('refused', address: address, port: port);
+          }
+          return Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+        },
+      );
+      final response = await client.get(
+        Uri.parse('http://model.lan:${server.port}/v1/models'),
+      );
+      expect(response.body, 'ok');
+      expect(dials, 2);
+      client.close();
+    });
+
+    test('a TLS handshake failure does not try the next address', () async {
+      final killer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      killer.listen((socket) {
+        socket.destroy();
+      });
+      addTearDown(killer.close);
+      var dials = 0;
+      final client = PathSelectingClient(
+        context: () => ctx(),
+        resolve: (_) async => [
+          _ip('203.0.113.20'),
+          InternetAddress.loopbackIPv4,
+        ],
+        connector: (address, port) {
+          dials++;
+          return Socket.startConnect(InternetAddress.loopbackIPv4, killer.port);
+        },
+      );
+      final request =
+          http.Request('GET', Uri.parse('https://models.example.test/v1'))
+            ..headers['authorization'] = 'Bearer sk-live'
+            ..headers[PathSelectingClient.hostedCredentialHeader] = '1';
+      await expectLater(client.send(request), throwsA(isA<Object>()));
+      expect(dials, 1);
       client.close();
     });
 
@@ -1101,6 +1153,116 @@ void main() {
         'policy_version': 3,
       });
       await server.close(force: true);
+    });
+
+    test('a discovered node keeps its LAN token on this device', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      String? authorization;
+      server.listen((request) async {
+        authorization = request.headers.value('authorization');
+        request.response.headers.contentType = ContentType(
+          'text',
+          'event-stream',
+        );
+        request.response.write(
+          'data: ${jsonEncode({
+            'choices': [
+              {
+                'index': 0,
+                'delta': {'content': 'hi'},
+              },
+            ],
+          })}\n\ndata: [DONE]\n\n',
+        );
+        await request.response.close();
+      });
+      addTearDown(() => server.close(force: true));
+      final inference = NetworkInferenceService(
+        client: PathSelectingClient(
+          context: () => const PathContext(
+            policy: _preferred,
+            vpn: VpnPathState.unavailable,
+            pairedHosts: {},
+          ),
+          resolve: (_) async => [InternetAddress.loopbackIPv4],
+        ),
+      );
+      final out = await inference
+          .generate(
+            target: NetworkModelTarget(
+              nodeId: 'disc',
+              nodeName: 'LAN node',
+              host: 'models.example.test',
+              port: server.port,
+              accessToken: 'ere_lan_secret',
+              modelId: 'm',
+              modelName: 'm',
+            ),
+            prompt: 'hello',
+          )
+          .join();
+      expect(out, 'hi');
+      expect(authorization, 'Bearer ere_lan_secret');
+      expect(inference.lastPath!.path, InferencePath.localPlaintext);
+    });
+
+    test('a hosted connection key is withheld on this device', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      String? authorization;
+      String? marker;
+      server.listen((request) async {
+        authorization = request.headers.value('authorization');
+        marker = request.headers.value(
+          PathSelectingClient.hostedCredentialHeader,
+        );
+        request.response.headers.contentType = ContentType(
+          'text',
+          'event-stream',
+        );
+        request.response.write(
+          'data: ${jsonEncode({
+            'choices': [
+              {
+                'index': 0,
+                'delta': {'content': 'hi'},
+              },
+            ],
+          })}\n\ndata: [DONE]\n\n',
+        );
+        await request.response.close();
+      });
+      addTearDown(() => server.close(force: true));
+      final inference = NetworkInferenceService(
+        client: PathSelectingClient(
+          context: () => const PathContext(
+            policy: _preferred,
+            vpn: VpnPathState.unavailable,
+            pairedHosts: {},
+          ),
+          resolve: (_) async => [InternetAddress.loopbackIPv4],
+        ),
+      );
+      final out = await inference
+          .generate(
+            target: NetworkModelTarget(
+              nodeId: 'conn:openai',
+              nodeName: 'OpenAI',
+              host: 'models.example.test',
+              port: server.port,
+              accessToken: 'sk-live',
+              modelId: 'm',
+              modelName: 'm',
+              apiBase: Uri.parse(
+                'http://models.example.test:${server.port}/v1',
+              ),
+              isConnection: true,
+            ),
+            prompt: 'hello',
+          )
+          .join();
+      expect(out, 'hi');
+      expect(authorization, isNull);
+      expect(marker, isNull);
     });
   });
 

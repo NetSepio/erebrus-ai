@@ -237,12 +237,16 @@ class PathSelectingClient extends http.BaseClient {
         Future<Socket> connect() async {
           // Like any client, try the allowed answers in order until one
           // accepts the TCP connection. Each was decided on its own.
+          // Credential headers change only for the attempt that is returned.
+          // A TLS failure is final: the next address must not inherit a
+          // request already adjusted for this one.
           Object? lastError;
           for (final (address, decision) in candidates) {
             if (cancelled) break;
+            final Socket socket;
             try {
               attempt = await _connect(address, port);
-              final socket = await attempt!.socket.timeout(
+              socket = await attempt!.socket.timeout(
                 connectionTimeout,
                 onTimeout: () {
                   attempt?.cancel();
@@ -253,22 +257,26 @@ class PathSelectingClient extends http.BaseClient {
                   );
                 },
               );
-              live
-                ..address = address
-                ..path = decision.path
-                ..socket = socket;
-              _lastDecision = decision;
-              // A2: a third-party model key must not reach local_plaintext.
-              // A pairing credential has no marker and is left in place.
-              if (decision.path == InferencePath.localPlaintext &&
-                  request.headers.containsKey(hostedCredentialHeader)) {
-                request.headers.remove('authorization');
-                request.headers.remove('x-api-key');
-              }
-              request.headers.remove(hostedCredentialHeader);
-              if (!secure) return socket;
-              // TLS is verified against the URL host, never the IP. A TLS
-              // failure is final: it does not fall back to another address.
+            } on SocketException catch (error) {
+              lastError = error;
+              continue;
+            }
+            live
+              ..address = address
+              ..path = decision.path
+              ..socket = socket;
+            _lastDecision = decision;
+            // A2: a third-party model key must not reach local_plaintext.
+            // A pairing credential has no marker and is left in place.
+            if (decision.path == InferencePath.localPlaintext &&
+                request.headers.containsKey(hostedCredentialHeader)) {
+              request.headers.remove('authorization');
+              request.headers.remove('x-api-key');
+            }
+            request.headers.remove(hostedCredentialHeader);
+            if (!secure) return socket;
+            // TLS is verified against the URL host, never the IP.
+            try {
               final tls = await SecureSocket.secure(
                 socket,
                 host: url.host,
@@ -276,8 +284,13 @@ class PathSelectingClient extends http.BaseClient {
               );
               live.socket = tls;
               return tls;
-            } on SocketException catch (error) {
-              lastError = error;
+            } catch (_) {
+              try {
+                socket.destroy();
+              } on Object {
+                // The handshake already closed it.
+              }
+              rethrow;
             }
           }
           throw lastError ??

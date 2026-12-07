@@ -1838,7 +1838,7 @@ class _BindAddressRowState extends State<_BindAddressRow> {
               chosen != null && !interfaces.any((i) => i.address == chosen);
           return SettingItem(
             title: 'Listen on',
-            description: missing || server.bindFellBack
+            description: chosen != null && (missing || server.bindFellBack)
                 ? '$chosen is not on this device now, so only apps on this device can connect.'
                 : chosen == null
                 ? 'Only apps on this device can connect. Pick a network so other devices can.'
