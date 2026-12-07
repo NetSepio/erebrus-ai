@@ -449,6 +449,60 @@ void main() {
       await restarted.load();
       expect(restarted.policy, QuantumPolicy.defaults);
     });
+
+    test(
+      'store: its owner keeps the policy; another account forgets it',
+      () async {
+        final store = QuantumPolicyStore();
+        await store.claimFor('a');
+        await store.apply(_required);
+        await store.claimFor('a');
+        expect(store.policy, _required);
+        final restarted = QuantumPolicyStore();
+        await restarted.claimFor('a');
+        expect(
+          restarted.policy,
+          _required,
+          reason: 'same account after restart',
+        );
+        await restarted.claimFor('b');
+        expect(restarted.policy, QuantumPolicy.defaults);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString('pq.policy.v1'), isNull);
+        expect(prefs.getString('pq.policy.owner.v1'), 'b');
+      },
+    );
+
+    test(
+      'store: the same session keeps the policy when its user id is filled in',
+      () async {
+        final store = QuantumPolicyStore();
+        await store.claimFor('imported', generation: 'g');
+        await store.apply(_required);
+        await store.claimFor('user', generation: 'g');
+        expect(store.policy, _required);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString('pq.policy.v1'), isNotNull);
+        expect(prefs.getString('pq.policy.owner.v1'), 'user');
+        expect(prefs.getString('pq.policy.generation.v1'), 'g');
+      },
+    );
+
+    test(
+      'store: a session with no account forgets the previous policy',
+      () async {
+        final store = QuantumPolicyStore();
+        await store.claimFor('a', generation: 'g');
+        await store.apply(_required);
+        await store.claimFor('', generation: 'g2');
+        expect(store.policy, QuantumPolicy.defaults);
+        expect(store.stale, isFalse);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString('pq.policy.v1'), isNull);
+        expect(prefs.getString('pq.policy.owner.v1'), isNull);
+        expect(prefs.getString('pq.policy.generation.v1'), isNull);
+      },
+    );
   });
 
   test('every load() caller waits for the cached policy', () async {

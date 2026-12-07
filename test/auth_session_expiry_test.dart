@@ -286,6 +286,120 @@ void main() {
         controller.dispose();
       },
     );
+
+    test('a session that ends on its own keeps the policy', () async {
+      SharedPreferences.setMockInitialValues({});
+      profile = {'id': 'user', 'quantum_policy': policy('required')};
+      h.store.session = _stored('old', h.now);
+      final controller = h.controller();
+      await controller.loadPersistedSession();
+      await settle();
+      expect(PathServices.policy.policy.isRequired, isTrue);
+      h.now = h.now.add(const Duration(hours: 25));
+      h.refreshHandler = (request) => _error(request, 401, 'SESSION_REVOKED');
+      await controller.revalidateSession();
+      await settle();
+      expect(controller.isAuthenticated, isFalse);
+      expect(PathServices.policy.policy.isRequired, isTrue);
+      controller.dispose();
+    });
+
+    for (final (user, keeps) in [('user', true), ('other', false)]) {
+      test(
+        keeps
+            ? 'signing in again keeps the policy when the profile fails'
+            : 'another account signing in forgets the policy',
+        () async {
+          SharedPreferences.setMockInitialValues({});
+          profile = {'id': 'user', 'quantum_policy': policy('required')};
+          h.store.session = _stored('old', h.now);
+          final controller = h.controller();
+          await controller.loadPersistedSession();
+          await settle();
+          expect(PathServices.policy.policy.isRequired, isTrue);
+          h.protectedHandler = (request) async {
+            final path = request.uri.path;
+            if (path.endsWith('/email/login/verify')) {
+              return _reply(request, {
+                ..._payload('again', h.now),
+                'user_id': user,
+              });
+            }
+            if (path.endsWith('/profile')) {
+              return _error(request, 503, 'UNAVAILABLE');
+            }
+            return _reply(request, {'entitled': true, 'status': 'active'});
+          };
+          await controller.verifyEmailLoginCode(
+            email: 'member@example.com',
+            code: '123456',
+          );
+          await settle();
+          expect(controller.bearerToken, 'again');
+          expect(controller.userId, user);
+          expect(PathServices.policy.policy.isRequired, keeps);
+          expect(PathServices.policy.stale, isTrue);
+          controller.dispose();
+        },
+      );
+    }
+
+    for (final (label, session) in [
+      (
+        'imported',
+        const StoredAuthSession(
+          token: 'legacy',
+          walletAddress: 'imported',
+          userId: 'imported',
+          role: 'user',
+          authMethod: 'manual_paste',
+          generation: 'account-1',
+        ),
+      ),
+      (
+        'empty user id',
+        const StoredAuthSession(
+          token: 'legacy',
+          walletAddress: 'wallet',
+          userId: '',
+          role: 'user',
+          authMethod: 'reown',
+          generation: 'account-1',
+        ),
+      ),
+    ]) {
+      test(
+        'a $label session keeps the policy when its user id is filled in',
+        () async {
+          SharedPreferences.setMockInitialValues({});
+          profile = {'id': 'user', 'quantum_policy': policy('required')};
+          h.store.session = session;
+          final controller = h.controller();
+          await controller.loadPersistedSession();
+          await settle();
+          expect(controller.userId, 'user');
+          expect(PathServices.policy.policy.isRequired, isTrue);
+          expect(PathServices.policy.stale, isFalse);
+          final prefs = await SharedPreferences.getInstance();
+          expect(prefs.getString('pq.policy.owner.v1'), 'user');
+          controller.dispose();
+
+          h.protectedHandler = (request) async {
+            if (request.uri.path.endsWith('/profile')) {
+              return _error(request, 503, 'UNAVAILABLE');
+            }
+            return _reply(request, {'entitled': true, 'status': 'active'});
+          };
+          final restarted = h.controller();
+          await restarted.loadPersistedSession();
+          await settle();
+          expect(restarted.userId, 'user');
+          expect(PathServices.policy.policy.isRequired, isTrue);
+          expect(PathServices.policy.stale, isTrue);
+          restarted.dispose();
+        },
+      );
+    }
   });
 
   test(

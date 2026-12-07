@@ -66,8 +66,12 @@ than shared logic.
   policy is not overwritten by an earlier `preferred`.
 - **Sign-out forgets the workspace policy.** The cached policy belonged to the
   signed-out account and applied to whoever signed in next. Sign-out and
-  switching accounts now clear it; a launch still enforces the cached policy
-  from the first request.
+  another account signing in now clear it. The cache records which account it
+  belongs to, so an expired or revoked session, and the same account signing
+  in again, keep the policy in force (stale if the profile can't be fetched),
+  and a launch still enforces it from the first request. A pasted or legacy
+  session that later learns its gateway user id is still that account. A new
+  session that names no account forgets the previous one.
 
 ## 1.1.3+5 — 2026-12-03
 

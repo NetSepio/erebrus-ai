@@ -13,6 +13,8 @@ class QuantumPolicyStore extends ChangeNotifier {
     : _prefs = prefs ?? SharedPreferences.getInstance;
 
   static const _key = 'pq.policy.v1';
+  static const _ownerKey = 'pq.policy.owner.v1';
+  static const _generationKey = 'pq.policy.generation.v1';
   final Future<SharedPreferences> Function() _prefs;
 
   QuantumPolicy _policy = QuantumPolicy.defaults;
@@ -82,14 +84,54 @@ class QuantumPolicyStore extends ChangeNotifier {
     _set(_policy, stale: true);
   }
 
-  /// Forgets the cached policy when the account signs out or another one
-  /// signs in. It belonged to that account's workspaces; the next account's
-  /// policy comes from its own profile, and until then the defaults apply.
+  /// Ties the cached policy to [owner]. The same owner keeps it. A different
+  /// owner on the same [generation] is that session learning its gateway user
+  /// id, so the owner is rewritten and the policy stays. Any other owner
+  /// forgets it. An empty [owner] with a stored owner forgets it too.
+  Future<void> claimFor(String owner, {String generation = ''}) async {
+    await load();
+    try {
+      final prefs = await _prefs();
+      final previous = prefs.getString(_ownerKey);
+      final previousGeneration = prefs.getString(_generationKey);
+      if (owner.isEmpty) {
+        if (previous != null) await clear();
+        return;
+      }
+      if (previous == owner) {
+        if (generation.isNotEmpty) {
+          await prefs.setString(_generationKey, generation);
+        }
+        return;
+      }
+      if (previous != null &&
+          generation.isNotEmpty &&
+          previousGeneration == generation) {
+        await prefs.setString(_ownerKey, owner);
+        return;
+      }
+      if (previous != null) {
+        _set(QuantumPolicy.defaults, stale: false);
+        await prefs.remove(_key);
+      }
+      await prefs.setString(_ownerKey, owner);
+      if (generation.isNotEmpty) {
+        await prefs.setString(_generationKey, generation);
+      }
+    } catch (e) {
+      debugPrint('[PQ] policy owner check failed (${e.runtimeType})');
+    }
+  }
+
+  /// Forgets the cached policy and who it belonged to when the account signs out.
   Future<void> clear() async {
     await load();
     _set(QuantumPolicy.defaults, stale: false);
     try {
-      await (await _prefs()).remove(_key);
+      final prefs = await _prefs();
+      await prefs.remove(_key);
+      await prefs.remove(_ownerKey);
+      await prefs.remove(_generationKey);
     } catch (e) {
       debugPrint('[PQ] policy cache clear failed (${e.runtimeType})');
     }

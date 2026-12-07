@@ -89,6 +89,7 @@ class WalletAuthController extends ChangeNotifier {
   final AuthSessionStore _store;
   late final AuthSessionRepository sessions;
   String? _sessionIdentity;
+  String? _claimedOwner;
   String? get sessionIdentity => _sessionIdentity;
 
   ReownAppKitModal? appKitModal;
@@ -708,6 +709,9 @@ class WalletAuthController extends ChangeNotifier {
     final mwaToken = _mwaAuthToken;
     DesktopWebAuth.clearPendingState();
     final confirmed = await sessions.logout();
+    // The workspace policy belonged to this account. It is forgotten only
+    // here: a session that ends on its own keeps it in force.
+    await _queuePolicyWrite(PathServices.policy.clear);
     if (!confirmed) {
       authError =
           'Signed out on this device. Remote session revocation is unconfirmed; connect and sign in again to manage your sessions.';
@@ -784,14 +788,30 @@ class WalletAuthController extends ChangeNotifier {
     final previousIdentity = _sessionIdentity;
     final accountChanged = stored?.generation != _sessionIdentity;
     _sessionIdentity = stored?.generation;
-    // The workspace policy belongs to the account. Sign-out or another
-    // account forgets it. A restore at launch (no session yet in this
-    // process) keeps the cached copy, in force from the first request.
     if (stored == null || (accountChanged && previousIdentity != null)) {
       _profileFetchedAt = null;
       _profileFetchId++;
       isLoadingProfile = false;
-      unawaited(PathServices.policy.clear());
+    }
+    // Expiry is not sign-out. claimFor keeps the policy and rewrites the
+    // owner when this same session's user id is filled in.
+    if (stored == null) {
+      _claimedOwner = null;
+    } else {
+      final owner = stored.userId.isNotEmpty
+          ? stored.userId
+          : stored.walletAddress;
+      if (accountChanged || owner != _claimedOwner) {
+        _claimedOwner = owner;
+        unawaited(
+          _queuePolicyWrite(
+            () => PathServices.policy.claimFor(
+              owner,
+              generation: stored.generation,
+            ),
+          ),
+        );
+      }
     }
     _token = stored?.token;
     _mwaAuthToken = stored?.mwaAuthToken;
@@ -910,14 +930,23 @@ class WalletAuthController extends ChangeNotifier {
     }
   }
 
+  /// Runs [write] after every policy write queued before it, so a profile
+  /// response, an owner check and a sign-out apply in the order they began.
+  Future<void> _queuePolicyWrite(Future<void> Function() write) {
+    final done = _profileWrite.then((_) => write());
+    _profileWrite = done.then((_) {}, onError: (Object _, StackTrace _) {});
+    return done;
+  }
+
   /// Runs [write] only if this fetch is still the latest for the same
-  /// signed-in account. A sign-out that lands during the write clears it.
+  /// signed-in account. A sign-out or another account that lands during the
+  /// write queues its own clear or owner check after it.
   Future<void> _commitProfile(
     int fetchId,
     int generation,
     Future<void> Function() write,
   ) async {
-    final done = _profileWrite.then((_) async {
+    await _queuePolicyWrite(() async {
       if (fetchId != _profileFetchId ||
           generation != sessions.generation ||
           !isAuthenticated) {
@@ -926,14 +955,8 @@ class WalletAuthController extends ChangeNotifier {
       await write();
       if (generation != sessions.generation || !isAuthenticated) {
         userProfile = null;
-        await PathServices.policy.clear();
       }
     });
-    _profileWrite = done.then(
-      (_) {},
-      onError: (Object _, StackTrace _) {},
-    );
-    await done;
   }
 
   Future<void> refreshAccountOrgInvites() async {
