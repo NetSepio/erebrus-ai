@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -23,6 +25,10 @@ class _ErebrusAppState extends State<ErebrusApp> with WidgetsBindingObserver {
   final _messengerKey = GlobalKey<ScaffoldMessengerState>();
   late int _sessionExpiredRevision;
 
+  /// Fetches the workspace policy again while the app stays open, so a
+  /// workspace that turns `required` applies without a restart.
+  Timer? _policyRefresh;
+
   @override
   void initState() {
     super.initState();
@@ -31,10 +37,15 @@ class _ErebrusAppState extends State<ErebrusApp> with WidgetsBindingObserver {
     widget.auth.addListener(_onAuthChanged);
     WidgetsBinding.instance.addObserver(this);
     if (widget.auth.sessionExpiredRevision > 0) _onAuthChanged();
+    _policyRefresh = Timer.periodic(
+      WalletAuthController.policyRefreshInterval,
+      (_) => unawaited(widget.auth.refreshPolicyIfDue()),
+    );
   }
 
   @override
   void dispose() {
+    _policyRefresh?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     widget.auth.removeListener(_onAuthChanged);
     _state.dispose();
@@ -44,7 +55,11 @@ class _ErebrusAppState extends State<ErebrusApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      widget.auth.revalidateSession();
+      unawaited(
+        widget.auth.revalidateSession().then(
+          (_) => widget.auth.refreshPolicyIfDue(),
+        ),
+      );
     }
   }
 

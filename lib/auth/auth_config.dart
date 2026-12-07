@@ -18,6 +18,14 @@ const kGoogleServerClientId = String.fromEnvironment(
 );
 bool get hasGoogleSignIn => kGoogleServerClientId.isNotEmpty;
 
+/// Google Sign-In **iOS** client id. Android derives its native client from the
+/// package name + SHA-1 registered in the Google Cloud project, but iOS has no
+/// such binding: GIDSignIn needs the client id handed to it. Asked to sign in
+/// without one it raises an Objective-C exception, which Dart cannot catch, so
+/// the app terminates instead of showing an error. Empty => Google sign-in is
+/// hidden on iOS rather than offered and fatal.
+const kGoogleIosClientId = String.fromEnvironment('GOOGLE_IOS_CLIENT_ID');
+
 /// Apple Sign-In Services id + redirect, needed only for the web/Android relay
 /// flow; on iOS/macOS native Apple sign-in uses the app's capability instead.
 /// Absent (and not on Apple platforms) => Apple sign-in is hidden.

@@ -10,8 +10,11 @@ import 'package:erebrus_ai/auth/gateway_auth_client.dart';
 import 'package:erebrus_ai/auth/session_mutex.dart';
 import 'package:erebrus_ai/auth/wallet_auth_controller.dart';
 import 'package:erebrus_ai/org/org_client.dart';
+import 'package:erebrus_ai/services/path/path_services.dart';
+import 'package:erebrus_ai/services/path/quantum_policy_store.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 final _epoch = DateTime.utc(2026, 10, 19);
 
@@ -153,6 +156,137 @@ void main() {
       restarted.dispose();
     },
   );
+
+  group('workspace policy', () {
+    Map<String, dynamic> policy(String mode) => {
+      'policy_version': 3,
+      'quantum_mode': mode,
+      'require_sealed_drop': false,
+      'allow_local_plaintext': true,
+    };
+    late QuantumPolicyStore previous;
+    var profiles = 0;
+    late Map<String, dynamic> profile;
+
+    setUp(() {
+      previous = PathServices.policy;
+      PathServices.policy = QuantumPolicyStore();
+      profiles = 0;
+      profile = {'id': 'user', 'quantum_policy': policy('preferred')};
+      h.protectedHandler = (request) async {
+        if (request.uri.path.endsWith('/profile')) {
+          profiles++;
+          return _reply(request, profile);
+        }
+        return _reply(request, {'entitled': true, 'status': 'active'});
+      };
+    });
+    tearDown(() => PathServices.policy = previous);
+
+    Future<void> settle() async {
+      for (var i = 0; i < 10; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    test(
+      'a launch restore keeps the cached policy; sign-out forgets it',
+      () async {
+        SharedPreferences.setMockInitialValues({
+          'pq.policy.v1': jsonEncode(policy('required')),
+        });
+        // An older gateway: the profile carries no policy, so the cache stays.
+        profile = {'id': 'user'};
+        h.store.session = _stored('old', h.now);
+        final controller = h.controller();
+        await controller.loadPersistedSession();
+        await settle();
+        expect(PathServices.policy.policy.isRequired, isTrue);
+        await controller.signOut();
+        await settle();
+        expect(PathServices.policy.policy.isRequired, isFalse);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString('pq.policy.v1'), isNull);
+        controller.dispose();
+      },
+    );
+
+    test('an open session picks up a policy change when due', () async {
+      SharedPreferences.setMockInitialValues({});
+      h.store.session = _stored('old', h.now);
+      final controller = h.controller();
+      await controller.loadPersistedSession();
+      expect(profiles, 1);
+      expect(PathServices.policy.policy.isRequired, isFalse);
+      profile = {'id': 'user', 'quantum_policy': policy('required')};
+      await controller.refreshPolicyIfDue();
+      expect(profiles, 1, reason: 'the last fetch is under a minute old');
+      await controller.refreshPolicyIfDue(minAge: Duration.zero);
+      expect(profiles, 2);
+      expect(PathServices.policy.policy.isRequired, isTrue);
+      controller.dispose();
+    });
+
+    test('accepting an invite fetches the policy again', () async {
+      SharedPreferences.setMockInitialValues({});
+      h.store.session = _stored('old', h.now);
+      final controller = h.controller();
+      await controller.loadPersistedSession();
+      profile = {'id': 'user', 'quantum_policy': policy('required')};
+      await controller.acceptAccountOrgInvite('invite-1');
+      expect(profiles, 2);
+      expect(PathServices.policy.policy.isRequired, isTrue);
+      controller.dispose();
+    });
+
+    test(
+      'an older profile response cannot replace a newer required policy',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        h.store.session = _stored('old', h.now);
+        final controller = h.controller();
+        await controller.loadPersistedSession();
+        expect(PathServices.policy.policy.isRequired, isFalse);
+
+        final hold = Completer<void>();
+        final started = Completer<void>();
+        var calls = 0;
+        h.protectedHandler = (request) async {
+          if (!request.uri.path.endsWith('/profile')) {
+            return _reply(request, {'entitled': true, 'status': 'active'});
+          }
+          calls++;
+          if (calls == 1) {
+            if (!started.isCompleted) started.complete();
+            await hold.future;
+            return _reply(request, {
+              'id': 'user',
+              'quantum_policy': policy('preferred'),
+            });
+          }
+          return _reply(request, {
+            'id': 'user',
+            'quantum_policy': policy('required'),
+          });
+        };
+
+        final older = controller.refreshProfile();
+        await started.future.timeout(const Duration(seconds: 2));
+        final newer = controller.refreshProfile();
+        await newer;
+        expect(PathServices.policy.policy.isRequired, isTrue);
+        hold.complete();
+        await older;
+        await settle();
+        expect(PathServices.policy.policy.isRequired, isTrue);
+        final prefs = await SharedPreferences.getInstance();
+        final cached = jsonDecode(prefs.getString('pq.policy.v1')!) as Map;
+        expect(cached['quantum_mode'], 'required');
+        expect(controller.isLoadingProfile, isFalse);
+        controller.dispose();
+      },
+    );
+  });
 
   test(
     'resume picks up logout committed by another repository/isolate',

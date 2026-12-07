@@ -82,6 +82,19 @@ class QuantumPolicyStore extends ChangeNotifier {
     _set(_policy, stale: true);
   }
 
+  /// Forgets the cached policy when the account signs out or another one
+  /// signs in. It belonged to that account's workspaces; the next account's
+  /// policy comes from its own profile, and until then the defaults apply.
+  Future<void> clear() async {
+    await load();
+    _set(QuantumPolicy.defaults, stale: false);
+    try {
+      await (await _prefs()).remove(_key);
+    } catch (e) {
+      debugPrint('[PQ] policy cache clear failed (${e.runtimeType})');
+    }
+  }
+
   void _set(QuantumPolicy policy, {required bool stale}) {
     if (policy == _policy && stale == _stale) return;
     _policy = policy;

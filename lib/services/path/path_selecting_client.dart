@@ -60,12 +60,14 @@ class PathBlockedException implements Exception {
 /// An HTTP client that decides the path (A1) before every connection and
 /// dials only an address it decided on.
 ///
-/// For each request it resolves the host once, runs [selectPath] on each
-/// answer in order, and connects to the first allowed address. That exact
-/// address is dialled (a DNS answer that changes later is never used), the
-/// connection is not pooled or reused, and redirects come back here to be
-/// decided again. A blocked request throws [PathBlockedException] before any
-/// socket is opened.
+/// For each request it resolves the host once, then runs [selectPath] on
+/// each answer under the policy in force at that moment. It dials only the
+/// allowed answers, in order and staggered as dart:io does for a host name,
+/// and uses the first that connects. That exact address is dialled (a DNS
+/// answer that changes later is never used), it is decided again once
+/// connected, the connection is not pooled or reused, and redirects come back
+/// here to be decided again. A blocked request throws [PathBlockedException]
+/// before any byte of it is sent.
 ///
 /// TLS is verified against the URL's host name, as a normal client would.
 class PathSelectingClient extends http.BaseClient {
@@ -111,6 +113,10 @@ class PathSelectingClient extends http.BaseClient {
   }
 
   static const _redirectStatuses = {301, 302, 303, 307, 308};
+
+  /// How long an address may take to connect before the next one is tried
+  /// alongside it. dart:io uses the same delay for a host name.
+  static const _attemptDelay = Duration(milliseconds: 250);
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -169,7 +175,6 @@ class PathSelectingClient extends http.BaseClient {
     http.BaseRequest request, {
     required bool downgraded,
   }) async {
-    final ctx = _context();
     final url = request.url;
     final port = effectivePort(url);
 
@@ -182,6 +187,8 @@ class PathSelectingClient extends http.BaseClient {
     if (addresses.isEmpty) {
       throw http.ClientException('No address for ${url.host}', url);
     }
+    // Read after the lookup, so a policy that changed during it applies.
+    final ctx = _context();
 
     // Decide every answer first; only allowed addresses are ever dialled.
     final candidates = <(InternetAddress, PathDecision)>[];
@@ -232,75 +239,64 @@ class PathSelectingClient extends http.BaseClient {
             uri,
           );
         }
-        ConnectionTask<Socket>? attempt;
-        var cancelled = false;
+        final attempts = _ConnectAttempts();
         Future<Socket> connect() async {
-          // Like any client, try the allowed answers in order until one
-          // accepts the TCP connection. Each was decided on its own.
-          // Credential headers change only for the attempt that is returned.
-          // A TLS failure is final: the next address must not inherit a
-          // request already adjusted for this one.
-          Object? lastError;
-          for (final (address, decision) in candidates) {
-            if (cancelled) break;
-            final Socket socket;
-            try {
-              attempt = await _connect(address, port);
-              socket = await attempt!.socket.timeout(
-                connectionTimeout,
-                onTimeout: () {
-                  attempt?.cancel();
-                  throw SocketException(
-                    'Connection timed out',
-                    address: address,
-                    port: port,
-                  );
-                },
-              );
-            } on SocketException catch (error) {
-              lastError = error;
-              continue;
-            }
-            live
-              ..address = address
-              ..path = decision.path
-              ..socket = socket;
-            _lastDecision = decision;
-            // A2: a third-party model key must not reach local_plaintext.
-            // A pairing credential has no marker and is left in place.
-            if (decision.path == InferencePath.localPlaintext &&
-                request.headers.containsKey(hostedCredentialHeader)) {
-              request.headers.remove('authorization');
-              request.headers.remove('x-api-key');
-            }
-            request.headers.remove(hostedCredentialHeader);
-            if (!secure) return socket;
-            // TLS is verified against the URL host, never the IP.
-            try {
-              final tls = await SecureSocket.secure(
-                socket,
-                host: url.host,
-                context: _securityContext,
-              );
-              live.socket = tls;
-              return tls;
-            } catch (_) {
-              try {
-                socket.destroy();
-              } on Object {
-                // The handshake already closed it.
-              }
-              rethrow;
-            }
+          final (socket, address) = await _connectFirst(
+            candidates,
+            port,
+            attempts,
+          );
+          // The policy or the tunnel may have changed while this connected.
+          // Credential headers change only for the attempt that is used.
+          final now = _context();
+          final decision = selectPath(
+            destination: url,
+            address: address,
+            policy: now.policy,
+            vpn: now.vpn,
+            pairedHosts: now.pairedHosts,
+            downgraded: downgraded,
+          ).withStale(now.policyStale);
+          _lastDecision = decision;
+          if (!decision.allowed) {
+            socket.destroy();
+            throw PathBlockedException(decision, url);
           }
-          throw lastError ??
-              SocketException('Connection cancelled', port: port);
+          live
+            ..address = address
+            ..path = decision.path
+            ..socket = socket;
+          // A2: a third-party model key must not reach local_plaintext.
+          // A pairing credential has no marker and is left in place.
+          if (decision.path == InferencePath.localPlaintext &&
+              request.headers.containsKey(hostedCredentialHeader)) {
+            request.headers.remove('authorization');
+            request.headers.remove('x-api-key');
+          }
+          request.headers.remove(hostedCredentialHeader);
+          if (!secure) return socket;
+          // TLS is verified against the URL host, never the IP. A TLS failure
+          // is final: the next address must not inherit a request already
+          // adjusted for this one.
+          try {
+            final tls = await SecureSocket.secure(
+              socket,
+              host: url.host,
+              context: _securityContext,
+            );
+            live.socket = tls;
+            return tls;
+          } catch (_) {
+            try {
+              socket.destroy();
+            } on Object {
+              // The handshake already closed it.
+            }
+            rethrow;
+          }
         }
 
-        return ConnectionTask.fromSocket(connect(), () {
-          cancelled = true;
-          attempt?.cancel();
-        });
+        return ConnectionTask.fromSocket(connect(), attempts.cancel);
       };
     _live[client] = live;
 
@@ -337,6 +333,75 @@ class PathSelectingClient extends http.BaseClient {
       client.close(force: true);
       rethrow;
     }
+  }
+
+  /// Connects to the first of [candidates] that accepts TCP. As dart:io does
+  /// for a host name (Happy Eyeballs, RFC 8305), the next address is tried
+  /// [_attemptDelay] after the previous attempt started, or at once when it
+  /// fails, so an address that hangs (broken IPv6, say) does not use up the
+  /// whole [connectionTimeout], which bounds the connection as a whole. The
+  /// other attempts are cancelled once one connects.
+  Future<(Socket, InternetAddress)> _connectFirst(
+    List<(InternetAddress, PathDecision)> candidates,
+    int port,
+    _ConnectAttempts attempts,
+  ) {
+    final done = Completer<(Socket, InternetAddress)>();
+    var next = 0;
+    var running = 0;
+    Object? lastError;
+
+    void settle() {
+      if (done.isCompleted || running > 0) return;
+      if (next < candidates.length && !attempts.cancelled) return;
+      done.completeError(
+        lastError ?? SocketException('Connection cancelled', port: port),
+      );
+    }
+
+    late final void Function() startNext;
+
+    Future<void> attempt(InternetAddress address) async {
+      try {
+        final task = await _connect(address, port);
+        attempts.add(task);
+        final socket = await task.socket;
+        if (done.isCompleted || attempts.cancelled) {
+          socket.destroy();
+          return;
+        }
+        attempts.keepOnly(task);
+        done.complete((socket, address));
+      } on SocketException catch (error) {
+        lastError = error;
+        if (!done.isCompleted) startNext();
+      } catch (error, stack) {
+        if (!done.isCompleted) {
+          attempts.cancel();
+          done.completeError(error, stack);
+        }
+      } finally {
+        running--;
+        settle();
+      }
+    }
+
+    startNext = () {
+      attempts.stagger?.cancel();
+      if (done.isCompleted || attempts.cancelled || next >= candidates.length) {
+        settle();
+        return;
+      }
+      final (address, _) = candidates[next++];
+      running++;
+      if (next < candidates.length) {
+        attempts.stagger = Timer(_attemptDelay, startNext);
+      }
+      unawaited(attempt(address));
+    };
+
+    startNext();
+    return done.future;
   }
 
   /// Decides every open connection again with the current context and ends
@@ -381,6 +446,41 @@ class PathSelectingClient extends http.BaseClient {
   void close() {
     _closed = true;
     invalidate();
+  }
+}
+
+/// The TCP attempts for one connection. Cancelling ends every attempt still
+/// running and starts no more.
+class _ConnectAttempts {
+  final List<ConnectionTask<Socket>> _tasks = [];
+  Timer? stagger;
+  bool cancelled = false;
+
+  void add(ConnectionTask<Socket> task) {
+    if (cancelled) {
+      task.cancel();
+    } else {
+      _tasks.add(task);
+    }
+  }
+
+  /// [winner] connected: the others are cancelled, and a later [cancel]
+  /// leaves it alone.
+  void keepOnly(ConnectionTask<Socket> winner) {
+    stagger?.cancel();
+    for (final task in _tasks) {
+      if (!identical(task, winner)) task.cancel();
+    }
+    _tasks.clear();
+  }
+
+  void cancel() {
+    cancelled = true;
+    stagger?.cancel();
+    for (final task in _tasks) {
+      task.cancel();
+    }
+    _tasks.clear();
   }
 }
 

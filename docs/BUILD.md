@@ -218,7 +218,7 @@ there; `flutter build apk --no-shrink` confirms that R8 is the cause.
 | `PLAYSTORE_KEYSTORE_BASE64`, `PLAYSTORE_STORE_PASSWORD`, `PLAYSTORE_KEY_ALIAS`, `PLAYSTORE_KEY_PASSWORD` | Secret | Play Store signing key (`base64 -i erebrus-ai-playstore.jks`) |
 | `DAPPSTORE_KEYSTORE_BASE64`, `DAPPSTORE_STORE_PASSWORD`, `DAPPSTORE_KEY_ALIAS`, `DAPPSTORE_KEY_PASSWORD` | Secret | dApp Store signing key; must be a different certificate |
 | `REOWN_PROJECT_ID` | Secret or variable | Required; wallet sign-in |
-| `GOOGLE_SERVER_CLIENT_ID`, `APPLE_SERVICE_ID`, `APPLE_REDIRECT_URI` | Secret or variable | Optional; app defaults apply when unset |
+| `GOOGLE_SERVER_CLIENT_ID`, `GOOGLE_IOS_CLIENT_ID`, `APPLE_SERVICE_ID`, `APPLE_REDIRECT_URI` | Secret or variable | Optional; app defaults apply when unset. TestFlight writes the iOS Google sign-in URL scheme from `GOOGLE_IOS_CLIENT_ID`. |
 | `GATEWAY_URL`, `EREBRUS_WEB_ORIGIN`, `MODEL_CATALOG_BASE_URL` | Variable | Optional; default to production |
 | `ENABLE_MACOS_BUILD` | Variable | `true` once CI can sign for team `76KW3AMAW5`; until then the macOS release job is skipped |
 

@@ -35,6 +35,7 @@ env:
   EREBRUS_WEB_ORIGIN: ${{ vars.EREBRUS_WEB_ORIGIN || 'https://erebrus.io' }}
   MODEL_CATALOG_BASE_URL: ${{ vars.MODEL_CATALOG_BASE_URL || 'https://erebrus.io' }}
   GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID || vars.GOOGLE_SERVER_CLIENT_ID }}
+  GOOGLE_IOS_CLIENT_ID: ${{ secrets.GOOGLE_IOS_CLIENT_ID || vars.GOOGLE_IOS_CLIENT_ID }}
   APPLE_SERVICE_ID: ${{ secrets.APPLE_SERVICE_ID || vars.APPLE_SERVICE_ID }}
   APPLE_REDIRECT_URI: ${{ secrets.APPLE_REDIRECT_URI || vars.APPLE_REDIRECT_URI }}
 
@@ -107,6 +108,8 @@ jobs:
           asc-private-key: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
 
       - run: scripts/write-ci-env.sh
+      # Google sign-in's URL scheme, from GOOGLE_IOS_CLIENT_ID in that .env.
+      - run: scripts/write-google-ios-xcconfig.sh
       - run: flutter pub get
       - run: scripts/pin-spm-platforms.sh ios
 

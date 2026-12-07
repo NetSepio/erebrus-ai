@@ -2,6 +2,73 @@
 
 Notable user-facing changes to Erebrus AI are documented here.
 
+## Unreleased
+
+### iOS sign-in
+
+The 1.1.3 TestFlight build could not sign in on iOS by any of three routes.
+All three worked on macOS, and each turned out to be an iOS-only gap rather
+than shared logic.
+
+- **Apple sign-in failed with "Authorization error 1000".** The iOS target
+  carried no entitlements file at all, so the app was never granted
+  `com.apple.developer.applesignin` and `ASAuthorizationController` refused
+  every request before showing a sheet. macOS has carried the same key in
+  `Runner/Release.entitlements` since Apple sign-in was added, which is why
+  only iOS was affected. The iOS target now has `Runner/Runner.entitlements`,
+  wired into its Debug, Release and Profile configurations.
+
+- **Google sign-in crashed the app.** Tapping the button terminated the
+  process from `-[GIDSignIn signInWithOptions:]`. Android resolves its native
+  OAuth client from the package name and signing certificate registered in the
+  Google Cloud project, so only the server client id was ever configured; iOS
+  has no such binding and needs the client id handed to it. Asked to sign in
+  without one, GIDSignIn raises an Objective-C exception, which cannot be
+  caught in Dart — so the failure was a crash rather than an error message.
+  The app now reads `GOOGLE_IOS_CLIENT_ID` and passes it on iOS, and hides the
+  Google button on iOS when it is not configured instead of offering a button
+  that is fatal.
+
+- **Google sign-in also needs its URL scheme on iOS.** GIDSignIn opens its
+  OAuth redirect through the reversed client id scheme
+  (`com.googleusercontent.apps.…`) and raises the same uncatchable exception
+  when Info.plist does not register it. `scripts/write-google-ios-xcconfig.sh`
+  writes the scheme from `GOOGLE_IOS_CLIENT_ID`, and TestFlight CI and
+  `build-all-release.sh` run it; both CI workflows now pass
+  `GOOGLE_IOS_CLIENT_ID`. Before signing in, the app checks that the scheme is
+  registered, so a build made without it shows an error instead of closing.
+
+- **Connect Wallet appeared to navigate back.** Reown AppKit's
+  `openModalView()` calls `closeModal()` when it believes a modal is already
+  open, and `closeModal()` pops the root navigator without checking that a
+  modal route is on it — so with no sheet to dismiss it popped the sign-in
+  page instead. AppKit can be left believing a modal is open when presenting
+  one throws, which happens on iOS and not macOS because only the iOS path
+  resolves the view from the stored context. Opening the wallet modal now
+  rebuilds it instead of handing that state back to AppKit.
+
+### Connections and the workspace policy
+
+- **Hosted providers connect when one address hangs.** Requests to a hosted
+  provider tried each DNS answer in turn and gave each the whole 10-second
+  connection timeout. When the first answer hung (common with broken IPv6),
+  the request failed before the next was tried. Answers are now tried as
+  dart:io does for a host name: the next one starts 250 ms after the previous,
+  or at once when it fails, and the first to connect is used.
+- **A policy change applies to requests already starting.** A request was
+  decided under the policy read before its DNS lookup. It is now decided
+  after the lookup, and again once its connection is open, so a workspace
+  that turns `required` stops it before anything is sent.
+- **The policy is refreshed while the app stays open.** It was fetched only
+  at launch and sign-in. It is now fetched again on resume, every 5 minutes
+  while the app is open, and after accepting a workspace invite. An older
+  response that arrives after a newer one does not replace it, so a `required`
+  policy is not overwritten by an earlier `preferred`.
+- **Sign-out forgets the workspace policy.** The cached policy belonged to the
+  signed-out account and applied to whoever signed in next. Sign-out and
+  switching accounts now clear it; a launch still enforces the cached policy
+  from the first request.
+
 ## 1.1.3+5 — 2026-12-03
 
 ### Android notifications

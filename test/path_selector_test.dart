@@ -435,6 +435,20 @@ void main() {
         expect(broken.stale, isTrue);
       },
     );
+
+    test('store: clear forgets a required policy and its cache', () async {
+      final store = QuantumPolicyStore();
+      await store.apply(_required);
+      await store.markStale();
+      await store.clear();
+      expect(store.policy, QuantumPolicy.defaults);
+      expect(store.stale, isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('pq.policy.v1'), isNull);
+      final restarted = QuantumPolicyStore();
+      await restarted.load();
+      expect(restarted.policy, QuantumPolicy.defaults);
+    });
   });
 
   test('every load() caller waits for the cached policy', () async {
@@ -605,6 +619,81 @@ void main() {
             ..headers[PathSelectingClient.hostedCredentialHeader] = '1';
       await expectLater(client.send(request), throwsA(isA<Object>()));
       expect(dials, 1);
+      client.close();
+    });
+
+    test('an address that hangs does not hold up the next one', () async {
+      // Broken IPv6, say: the first answer never connects. dart:io tries the
+      // next address 250 ms in, and so does this client.
+      final hung = Completer<Socket>();
+      var cancelled = false;
+      final client = PathSelectingClient(
+        context: () => ctx(paired: {'model.lan:${server.port}'}),
+        resolve: (_) async => [_ip('192.168.50.7'), _ip('192.168.50.8')],
+        connectionTimeout: const Duration(seconds: 5),
+        connector: (address, port) async {
+          if (address.address == '192.168.50.7') {
+            return ConnectionTask.fromSocket(hung.future, () {
+              cancelled = true;
+              hung.completeError(
+                SocketException('cancelled', address: address, port: port),
+              );
+            });
+          }
+          return Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+        },
+      );
+      final clock = Stopwatch()..start();
+      final response = await client.get(
+        Uri.parse('http://model.lan:${server.port}/v1/models'),
+      );
+      expect(response.body, 'ok');
+      expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+      expect(cancelled, isTrue, reason: 'the hung attempt is cancelled');
+      client.close();
+    });
+
+    test('a policy that changes during the lookup applies', () async {
+      var policy = _preferred;
+      var dials = 0;
+      final client = PathSelectingClient(
+        context: () => ctx(policy: policy),
+        resolve: (_) async {
+          policy = _required;
+          return [_ip('203.0.113.10')];
+        },
+        connector: (a, p) {
+          dials++;
+          return Socket.startConnect(a, p);
+        },
+      );
+      await expectLater(
+        client.get(Uri.parse('https://api.example.test/v1/models')),
+        throwsA(_refused(PathReason.pqUnavailable)),
+      );
+      expect(dials, 0);
+      client.close();
+    });
+
+    test('a policy that changes while connecting stops the request', () async {
+      var policy = _preferred;
+      final client = PathSelectingClient(
+        context: () => ctx(policy: policy),
+        resolve: (_) async => [_ip('203.0.113.10')],
+        connector: (a, p) {
+          policy = _required;
+          return Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+        },
+      );
+      await expectLater(
+        client.post(
+          Uri.parse('https://api.example.test/v1/chat/completions'),
+          body: '{"messages":[{"role":"user","content":"secret prompt"}]}',
+        ),
+        throwsA(_refused(PathReason.pqUnavailable)),
+      );
+      expect(seen, isEmpty);
+      expect(client.lastDecision!.reason, PathReason.pqUnavailable);
       client.close();
     });
 
