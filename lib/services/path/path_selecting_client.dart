@@ -126,6 +126,10 @@ class PathSelectingClient extends http.BaseClient {
         (request.method == 'GET' || request.method == 'HEAD');
     var current = request;
     var downgraded = false;
+    // Read before the first hop, which removes the marker. A same-origin
+    // redirect keeps it, so a hop that resolves to this device still drops
+    // the key.
+    final hosted = request.headers.containsKey(hostedCredentialHeader);
     for (var hop = 0; ; hop++) {
       final response = await _sendOnce(current, downgraded: downgraded);
       final location = response.headers['location'];
@@ -144,13 +148,17 @@ class PathSelectingClient extends http.BaseClient {
           next.scheme.toLowerCase() == 'http') {
         downgraded = true;
       }
-      current = _redirected(current, next);
+      current = _redirected(current, next, hosted: hosted);
     }
   }
 
   /// A redirect is a new request to a new destination. Credentials stay with
-  /// the origin they were given for.
-  http.Request _redirected(http.BaseRequest from, Uri to) {
+  /// the origin they were given for, and keep the hosted-key marker there.
+  http.Request _redirected(
+    http.BaseRequest from,
+    Uri to, {
+    required bool hosted,
+  }) {
     final sameOrigin =
         from.url.scheme == to.scheme &&
         from.url.host == to.host &&
@@ -168,6 +176,7 @@ class PathSelectingClient extends http.BaseClient {
       }
       next.headers[name] = value;
     });
+    if (sameOrigin && hosted) next.headers[hostedCredentialHeader] = '1';
     return next;
   }
 
@@ -177,6 +186,19 @@ class PathSelectingClient extends http.BaseClient {
   }) async {
     final url = request.url;
     final port = effectivePort(url);
+
+    // A refusal that no address could change is made before the lookup, so
+    // a refused host name is never resolved.
+    final before = _context();
+    final early = refuseWithoutAddress(
+      destination: url,
+      policy: before.policy,
+      downgraded: downgraded,
+    )?.withStale(before.policyStale);
+    if (early != null) {
+      _lastDecision = early;
+      throw PathBlockedException(early, url);
+    }
 
     List<InternetAddress> addresses;
     try {
@@ -191,7 +213,7 @@ class PathSelectingClient extends http.BaseClient {
     final ctx = _context();
 
     // Decide every answer first; only allowed addresses are ever dialled.
-    final candidates = <(InternetAddress, PathDecision)>[];
+    final allowed = <(InternetAddress, PathDecision)>[];
     PathDecision? firstBlocked;
     for (final address in addresses) {
       final decision = selectPath(
@@ -203,11 +225,17 @@ class PathSelectingClient extends http.BaseClient {
         downgraded: downgraded,
       ).withStale(ctx.policyStale);
       if (decision.allowed) {
-        candidates.add((address, decision));
+        allowed.add((address, decision));
       } else {
         firstBlocked ??= decision;
       }
     }
+    // The tunnel is preferred: pq_tunnel answers are dialled first, then
+    // tunnel, then the rest, each group in DNS order.
+    final candidates = [
+      for (var rank = 0; rank < 3; rank++)
+        ...allowed.where((c) => _preference(c.$2.path) == rank),
+    ];
     if (candidates.isEmpty) {
       _lastDecision = firstBlocked;
       throw PathBlockedException(firstBlocked!, url);
@@ -241,11 +269,20 @@ class PathSelectingClient extends http.BaseClient {
         }
         final attempts = _ConnectAttempts();
         Future<Socket> connect() async {
-          final (socket, address) = await _connectFirst(
+          final (socket, address, dialled) = await _connectFirst(
             candidates,
             port,
             attempts,
           );
+          // dart:io gave up (the connection timeout) while this connected.
+          if (attempts.cancelled) {
+            socket.destroy();
+            throw SocketException(
+              'Connection cancelled',
+              address: address,
+              port: port,
+            );
+          }
           // The policy or the tunnel may have changed while this connected.
           // Credential headers change only for the attempt that is used.
           final now = _context();
@@ -261,6 +298,18 @@ class PathSelectingClient extends http.BaseClient {
           if (!decision.allowed) {
             socket.destroy();
             throw PathBlockedException(decision, url);
+          }
+          // The socket was opened on the path decided when it was dialled.
+          // If a tunnel came up or went down since, that path no longer
+          // describes it: it is not relabelled, the request is retried with
+          // a new decision.
+          if (decision.path != dialled.path) {
+            socket.destroy();
+            throw SocketException(
+              'The network path changed while connecting; try again',
+              address: address,
+              port: port,
+            );
           }
           live
             ..address = address
@@ -284,6 +333,14 @@ class PathSelectingClient extends http.BaseClient {
               host: url.host,
               context: _securityContext,
             );
+            if (attempts.cancelled) {
+              tls.destroy();
+              throw SocketException(
+                'Connection cancelled',
+                address: address,
+                port: port,
+              );
+            }
             live.socket = tls;
             return tls;
           } catch (_) {
@@ -296,6 +353,11 @@ class PathSelectingClient extends http.BaseClient {
           }
         }
 
+        // dart:io cancels the task when its connection timeout fires and
+        // never looks at the socket again. An attempt that already won is
+        // closed by connect() once its handshake ends (dart:io gives no way
+        // to abort a TLS handshake in progress: SecureSocket.secure detaches
+        // the socket it was given).
         return ConnectionTask.fromSocket(connect(), attempts.cancel);
       };
     _live[client] = live;
@@ -308,18 +370,7 @@ class PathSelectingClient extends http.BaseClient {
       // Shut down once this response ends; no other request uses it.
       client.close();
       return http.StreamedResponse(
-        response.stream.transform(
-          StreamTransformer.fromHandlers(
-            handleDone: (sink) {
-              _live.remove(client);
-              sink.close();
-            },
-            handleError: (error, stack, sink) {
-              _live.remove(client);
-              sink.addError(error, stack);
-            },
-          ),
-        ),
+        _tracked(response.stream, client),
         response.statusCode,
         contentLength: response.contentLength,
         request: response.request,
@@ -335,20 +386,60 @@ class PathSelectingClient extends http.BaseClient {
     }
   }
 
+  /// [body], which stops counting as an open connection once it ends, fails
+  /// or its listener cancels.
+  Stream<List<int>> _tracked(Stream<List<int>> body, HttpClient client) {
+    late final StreamSubscription<List<int>> source;
+    final out = StreamController<List<int>>(sync: true);
+    out
+      ..onListen = () {
+        source = body.listen(
+          out.add,
+          onError: (Object error, StackTrace stack) {
+            _live.remove(client);
+            out.addError(error, stack);
+          },
+          onDone: () {
+            _live.remove(client);
+            out.close();
+          },
+        );
+      }
+      ..onPause = (() => source.pause())
+      ..onResume = (() => source.resume())
+      ..onCancel = () {
+        _live.remove(client);
+        return source.cancel();
+      };
+    return out.stream;
+  }
+
+  static int _preference(InferencePath path) => switch (path) {
+    InferencePath.pqTunnel => 0,
+    InferencePath.tunnel => 1,
+    _ => 2,
+  };
+
   /// Connects to the first of [candidates] that accepts TCP. As dart:io does
   /// for a host name (Happy Eyeballs, RFC 8305), the next address is tried
   /// [_attemptDelay] after the previous attempt started, or at once when it
   /// fails, so an address that hangs (broken IPv6, say) does not use up the
   /// whole [connectionTimeout], which bounds the connection as a whole. The
   /// other attempts are cancelled once one connects.
-  Future<(Socket, InternetAddress)> _connectFirst(
+  ///
+  /// Only addresses on the same path race. One on a less preferred path
+  /// starts after every attempt ahead of it has failed, so a slower
+  /// pq_tunnel address is not beaten by a faster public_tls one. Returns the
+  /// winner with the decision it was dialled under.
+  Future<(Socket, InternetAddress, PathDecision)> _connectFirst(
     List<(InternetAddress, PathDecision)> candidates,
     int port,
     _ConnectAttempts attempts,
   ) {
-    final done = Completer<(Socket, InternetAddress)>();
+    final done = Completer<(Socket, InternetAddress, PathDecision)>();
     var next = 0;
     var running = 0;
+    InferencePath? runningPath;
     Object? lastError;
 
     void settle() {
@@ -361,7 +452,8 @@ class PathSelectingClient extends http.BaseClient {
 
     late final void Function() startNext;
 
-    Future<void> attempt(InternetAddress address) async {
+    Future<void> attempt(InternetAddress address, PathDecision decision) async {
+      var failed = false;
       try {
         final task = await _connect(address, port);
         attempts.add(task);
@@ -371,10 +463,10 @@ class PathSelectingClient extends http.BaseClient {
           return;
         }
         attempts.keepOnly(task);
-        done.complete((socket, address));
+        done.complete((socket, address, decision));
       } on SocketException catch (error) {
         lastError = error;
-        if (!done.isCompleted) startNext();
+        failed = true;
       } catch (error, stack) {
         if (!done.isCompleted) {
           attempts.cancel();
@@ -382,6 +474,9 @@ class PathSelectingClient extends http.BaseClient {
         }
       } finally {
         running--;
+        // After the count drops, so a less preferred address may start once
+        // the last attempt ahead of it has failed.
+        if (failed && !done.isCompleted) startNext();
         settle();
       }
     }
@@ -392,12 +487,17 @@ class PathSelectingClient extends http.BaseClient {
         settle();
         return;
       }
-      final (address, _) = candidates[next++];
+      final (address, decision) = candidates[next];
+      // A less preferred path waits for the attempts still running.
+      if (running > 0 && decision.path != runningPath) return;
+      next++;
       running++;
-      if (next < candidates.length) {
+      runningPath = decision.path;
+      if (next < candidates.length &&
+          candidates[next].$2.path == decision.path) {
         attempts.stagger = Timer(_attemptDelay, startNext);
       }
-      unawaited(attempt(address));
+      unawaited(attempt(address, decision));
     };
 
     startNext();

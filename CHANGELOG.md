@@ -72,6 +72,21 @@ than shared logic.
   and a launch still enforces it from the first request. A pasted or legacy
   session that later learns its gateway user id is still that account. A new
   session that names no account forgets the previous one.
+- **Tighter path decisions.**
+  - Plain HTTP to a public address is refused even inside a tunnel that
+    routes everything.
+  - A post-quantum tunnel address is tried first, and only addresses on the
+    same path race each other. A faster public or local answer no longer
+    wins over a slower tunnel one.
+  - A connection whose path changed while it opened is refused and retried,
+    rather than relabelled.
+  - A hosted provider key keeps its protection across a same-origin redirect.
+  - A refused scheme or an https-to-http redirect is refused before its host
+    is looked up.
+  - A TLS connection that finishes after the timeout is closed, not left open.
+  - A stream the app stops reading no longer counts as an open connection.
+  - The iOS build script reads `GOOGLE_IOS_CLIENT_ID` from `.env` as the app
+    does: a later empty line no longer hides Google sign-in.
 
 ## 1.1.3+5 — 2026-12-03
 

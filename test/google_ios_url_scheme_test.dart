@@ -73,26 +73,46 @@ void main() {
     }
   });
 
-  test('the build script writes the scheme the app checks for', () async {
+  /// Runs a copy of the build script against [dotenv] and returns what it
+  /// wrote, or null when it wrote nothing.
+  Future<String?> runScript(String dotenv) async {
     final root = await Directory.systemTemp.createTemp('gsi-xcconfig-');
     addTearDown(() => root.delete(recursive: true));
     await Directory('${root.path}/scripts').create();
     await Directory('${root.path}/ios/Flutter').create(recursive: true);
     final script = File('${root.path}/scripts/write-google-ios-xcconfig.sh');
     await File('scripts/write-google-ios-xcconfig.sh').copy(script.path);
-    await File(
-      '${root.path}/.env',
-    ).writeAsString('GOOGLE_IOS_CLIENT_ID="$clientId"\n');
-    final run = await Process.run('bash', [script.path]);
-    expect(run.exitCode, 0, reason: '${run.stderr}');
-    final written = File(
-      '${root.path}/ios/Flutter/GoogleSignIn.xcconfig',
-    ).readAsStringSync();
-    expect(
-      written,
-      contains(
-        'GOOGLE_REVERSED_CLIENT_ID = ${googleReversedClientId(clientId)}\n',
-      ),
+    await File('${root.path}/.env').writeAsString(dotenv);
+    final run = await Process.run(
+      'bash',
+      [script.path],
+      environment: {'GOOGLE_IOS_CLIENT_ID': ''},
     );
+    expect(run.exitCode, 0, reason: '${run.stderr}');
+    final out = File('${root.path}/ios/Flutter/GoogleSignIn.xcconfig');
+    return out.existsSync() ? out.readAsStringSync() : null;
+  }
+
+  final scheme =
+      'GOOGLE_REVERSED_CLIENT_ID = ${googleReversedClientId(clientId)}\n';
+
+  test('the build script writes the scheme the app checks for', () async {
+    expect(
+      await runScript('GOOGLE_IOS_CLIENT_ID="$clientId"\n'),
+      contains(scheme),
+    );
+  });
+
+  test('the build script reads .env as the app does', () async {
+    // RuntimeConfig keeps the last value that is not empty, so a later empty
+    // line must not leave the app with an id and no URL scheme.
+    for (final dotenv in [
+      'GOOGLE_IOS_CLIENT_ID=$clientId\nGOOGLE_IOS_CLIENT_ID=\n',
+      "GOOGLE_IOS_CLIENT_ID='$clientId'\r\nGOOGLE_IOS_CLIENT_ID=\"\"\r\n",
+      '  GOOGLE_IOS_CLIENT_ID = $clientId  \n# GOOGLE_IOS_CLIENT_ID=x',
+    ]) {
+      expect(await runScript(dotenv), contains(scheme), reason: dotenv);
+    }
+    expect(await runScript('GOOGLE_IOS_CLIENT_ID=\n'), isNull);
   });
 }

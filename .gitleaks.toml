@@ -12,3 +12,8 @@ paths = [
   '''android/key\.properties\.example$''',
   '''android/release-keys/.*''',
 ]
+# Preference key names such as `_ownerKey = 'pq.policy.owner.v1'` trip
+# generic-api-key. Only that exact shape is allowed, not any value.
+regexes = [
+  '''^pq\.policy(\.[a-z]+)*\.v[0-9]+$''',
+]

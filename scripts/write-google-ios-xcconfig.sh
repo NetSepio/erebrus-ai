@@ -20,16 +20,22 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT="${ROOT_DIR}/ios/Flutter/GoogleSignIn.xcconfig"
 
-# The last GOOGLE_IOS_CLIENT_ID= line of .env, parsed as RuntimeConfig does:
-# trimmed, with one pair of surrounding quotes removed.
+# GOOGLE_IOS_CLIENT_ID from .env, parsed as RuntimeConfig does: each value
+# trimmed, with one pair of surrounding quotes removed, and the last one that
+# is not empty wins (an empty line later in the file does not clear it).
 from_dotenv() {
-  local file="${ROOT_DIR}/.env" value
+  local file="${ROOT_DIR}/.env" line v value=""
   [[ -f "${file}" ]] || return 0
-  value="$(sed -n 's/^[[:space:]]*GOOGLE_IOS_CLIENT_ID[[:space:]]*=//p' "${file}" | tail -1 | tr -d '\r')"
-  value="$(printf '%s' "${value}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  if [[ "${value}" == \"*\" || "${value}" == \'*\' ]]; then
-    value="${value:1:${#value}-2}"
-  fi
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ "${line}" =~ ^[[:space:]]*GOOGLE_IOS_CLIENT_ID[[:space:]]*=(.*)$ ]] || continue
+    v="${BASH_REMATCH[1]}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    if [[ ${#v} -ge 2 && ("${v}" == \"*\" || "${v}" == \'*\') ]]; then
+      v="${v:1:${#v}-2}"
+    fi
+    [[ -n "${v}" ]] && value="${v}"
+  done <"${file}"
   printf '%s' "${value}"
 }
 

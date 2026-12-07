@@ -245,6 +245,28 @@ bool isNonPublicAddress(InternetAddress address) {
   return (r[0] & 0xfe) == 0xfc || (r[0] == 0xfe && (r[1] & 0xc0) == 0x80);
 }
 
+/// The refusals of [selectPath] that do not depend on the address: a scheme
+/// other than http or https, and a redirect from https to http. Null when the
+/// address decides. The client checks this before resolving a host name, so
+/// a refused name is never looked up.
+PathDecision? refuseWithoutAddress({
+  required Uri destination,
+  required QuantumPolicy policy,
+  bool downgraded = false,
+}) {
+  final scheme = destination.scheme.toLowerCase();
+  // A redirect from https to http is never followed, even to this device.
+  if ((scheme != 'http' && scheme != 'https') || downgraded) {
+    return PathDecision(
+      path: InferencePath.blocked,
+      allowed: false,
+      reason: PathReason.insecureTransport,
+      policyVersion: policy.policyVersion,
+    );
+  }
+  return null;
+}
+
 /// Decides the path for one connection (A1).
 ///
 /// [address] is the address that will actually be dialled for
@@ -285,14 +307,22 @@ PathDecision selectPath({
         )
       : allow(path);
 
+  final early = refuseWithoutAddress(
+    destination: destination,
+    policy: policy,
+    downgraded: downgraded,
+  );
+  if (early != null) return early;
   final scheme = destination.scheme.toLowerCase();
-  if (scheme != 'http' && scheme != 'https') {
-    return block(PathReason.insecureTransport);
-  }
-  // A redirect from https to http is never followed, even to this device.
-  if (downgraded) return block(PathReason.insecureTransport);
 
   if (isThisDevice(address)) return allow(InferencePath.localPlaintext);
+
+  // Plain HTTP to a public address is refused whatever routes it. A full
+  // tunnel (0.0.0.0/0, ::/0) routes every address, and past the node that
+  // request travels in the clear.
+  if (scheme == 'http' && !isNonPublicAddress(address)) {
+    return block(PathReason.insecureTransport);
+  }
 
   if (vpn.routes(address)) {
     return vpn.label == 'pq_psk'

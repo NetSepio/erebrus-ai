@@ -292,6 +292,36 @@ void main() {
       },
     );
 
+    test('a full tunnel never makes public plain HTTP allowed', () {
+      // The Erebrus tunnel routes everything; past the node a plain HTTP
+      // request to a public host travels in the clear.
+      for (final label in ['pq_psk', 'classical']) {
+        final vpn = _vpn(label, ['0.0.0.0/0', '::/0']);
+        for (final policy in [_preferred, _required]) {
+          for (final (url, address) in [
+            ('http://203.0.113.5/v1', '203.0.113.5'),
+            ('http://[2606:4700::1111]/v1', '2606:4700::1111'),
+          ]) {
+            expect(
+              _decide(url, address, policy: policy, vpn: vpn),
+              _blocked(PathReason.insecureTransport),
+              reason: '$label ${policy.quantumMode} $url',
+            );
+          }
+        }
+      }
+      // HTTPS to the same address is the tunnel path.
+      expect(
+        _decide(
+          'https://api.example.com/v1',
+          '203.0.113.5',
+          policy: _required,
+          vpn: _vpn('pq_psk', ['0.0.0.0/0', '::/0']),
+        ),
+        _allowed(InferencePath.pqTunnel),
+      );
+    });
+
     test('a blocked or absent tunnel routes nothing', () {
       for (final vpn in [
         _vpn('blocked', ['10.8.0.0/24']),
@@ -899,6 +929,150 @@ void main() {
       client.close();
     });
 
+    test('a same-origin redirect still withholds a hosted key', () async {
+      // The second hop resolves to this device (a rebinding name, say), so
+      // the key is withheld there just as on a first hop.
+      handle = (request) async {
+        if (request.uri.path == '/v1/models') {
+          request.response
+            ..statusCode = 302
+            ..headers.set('location', '/v1/next');
+        } else {
+          request.response.write('ok');
+        }
+        await request.response.close();
+      };
+      var lookups = 0;
+      final client = PathSelectingClient(
+        context: () => ctx(vpn: _vpn('pq_psk', ['10.8.0.0/24'])),
+        resolve: (_) async => lookups++ == 0
+            ? [_ip('10.8.0.7')]
+            : [InternetAddress.loopbackIPv4],
+        connector: (a, p) =>
+            Socket.startConnect(InternetAddress.loopbackIPv4, server.port),
+      );
+      final request =
+          http.Request(
+              'GET',
+              Uri.parse('http://node.vpn:${server.port}/v1/models'),
+            )
+            ..headers['authorization'] = 'Bearer sk-live'
+            ..headers[PathSelectingClient.hostedCredentialHeader] = '1';
+      final response = await client.send(request);
+      expect(await response.stream.bytesToString(), 'ok');
+      expect(seen, hasLength(2));
+      expect(seen.first.headers.value('authorization'), 'Bearer sk-live');
+      expect(seen.last.headers.value('authorization'), isNull);
+      for (final hop in seen) {
+        expect(
+          hop.headers.value(PathSelectingClient.hostedCredentialHeader),
+          isNull,
+        );
+      }
+      expect(client.lastDecision!.path, InferencePath.localPlaintext);
+      client.close();
+    });
+
+    test('a slower pq_tunnel answer beats a faster local one', () async {
+      final dialled = <String>[];
+      final client = PathSelectingClient(
+        context: () => ctx(
+          vpn: _vpn('pq_psk', ['10.8.0.0/24']),
+          paired: {'model.lan:${server.port}'},
+        ),
+        // DNS lists the paired LAN address first.
+        resolve: (_) async => [_ip('192.168.50.5'), _ip('10.8.0.7')],
+        connector: (a, p) async {
+          dialled.add(a.address);
+          if (a.address == '10.8.0.7') {
+            await Future<void>.delayed(const Duration(milliseconds: 400));
+          }
+          return Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+        },
+      );
+      final r = await client.get(
+        Uri.parse('http://model.lan:${server.port}/v1/models'),
+      );
+      expect(r.body, 'ok');
+      expect(dialled, ['10.8.0.7']);
+      expect(client.lastDecision!.path, InferencePath.pqTunnel);
+      client.close();
+    });
+
+    test('a tunnel that comes up while connecting is not relabelled', () async {
+      var vpn = VpnPathState.unavailable;
+      final client = PathSelectingClient(
+        context: () => ctx(vpn: vpn, paired: {'model.lan:${server.port}'}),
+        resolve: (_) async => [_ip('10.8.0.7')],
+        connector: (a, p) {
+          // Dialled as local_plaintext; by the time it connects the address
+          // is inside a tunnel.
+          vpn = _vpn('pq_psk', ['10.8.0.0/24']);
+          return Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+        },
+      );
+      await expectLater(
+        client.get(Uri.parse('http://model.lan:${server.port}/v1/models')),
+        throwsA(
+          predicate((e) => e.toString().contains('path changed'), 'a retry'),
+        ),
+      );
+      expect(seen, isEmpty);
+      client.close();
+    });
+
+    test('a refused scheme is never resolved', () async {
+      var lookups = 0;
+      final client = PathSelectingClient(
+        context: () => ctx(),
+        resolve: (_) async {
+          lookups++;
+          return [_ip('203.0.113.5')];
+        },
+      );
+      await expectLater(
+        client.get(Uri.parse('ftp://files.example.test/model.bin')),
+        throwsA(_refused(PathReason.insecureTransport)),
+      );
+      expect(lookups, 0);
+      expect(client.lastDecision!.reason, PathReason.insecureTransport);
+      client.close();
+    });
+
+    test('a cancelled stream stops counting as open', () async {
+      final more = Completer<void>();
+      addTearDown(() {
+        if (!more.isCompleted) more.complete();
+      });
+      handle = (request) async {
+        request.response.bufferOutput = false;
+        request.response.write('data: one\n\n');
+        await request.response.flush();
+        await more.future;
+        await request.response.close();
+      };
+      var vpn = _vpn('pq_psk', ['10.8.0.0/24']);
+      final client = PathSelectingClient(
+        context: () => ctx(policy: _required, vpn: vpn),
+        resolve: (_) async => [_ip('10.8.0.7')],
+        connector: (a, p) =>
+            Socket.startConnect(InternetAddress.loopbackIPv4, server.port),
+      );
+      final response = await client.send(
+        http.Request('GET', Uri.parse('http://node.vpn:${server.port}/stream')),
+      );
+      final first = Completer<void>();
+      final subscription = response.stream.listen((_) {
+        if (!first.isCompleted) first.complete();
+      });
+      await first.future.timeout(const Duration(seconds: 5));
+      await subscription.cancel();
+      // The tunnel then drops: nothing is left open to end.
+      vpn = _vpn('classical', ['10.8.0.0/24']);
+      expect(client.revalidate(), 0);
+      client.close();
+    });
+
     group('TLS', () {
       late HttpServer tls;
       late SecurityContext trust;
@@ -1002,6 +1176,108 @@ void main() {
           throwsA(_refused(PathReason.insecureTransport)),
         );
         expect(seen, isEmpty);
+        client.close();
+      });
+
+      test('the http hop of a downgrade is never resolved', () async {
+        if (skip != null) return;
+        final looked = <String>[];
+        final client = PathSelectingClient(
+          context: ctx,
+          securityContext: trust,
+          resolve: (host) {
+            looked.add(host);
+            return PathSelectingClient.defaultResolve(host);
+          },
+        );
+        await expectLater(
+          client.get(Uri.parse('https://localhost:${tls.port}/down')),
+          throwsA(_refused(PathReason.insecureTransport)),
+        );
+        expect(looked, ['localhost']);
+        client.close();
+      });
+
+      test('a handshake that ends after the timeout is closed', () async {
+        if (skip != null) return;
+        // Holds the client's first bytes until after its connection timeout,
+        // then relays to the TLS server, so the handshake completes late.
+        final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final open = <Socket>[];
+        final closed = Completer<void>();
+        relay.listen((inbound) async {
+          open.add(inbound);
+          final upstream = await Socket.connect(
+            InternetAddress.loopbackIPv4,
+            tls.port,
+          );
+          open.add(upstream);
+          final held = <List<int>>[];
+          var relaying = false;
+          inbound.listen(
+            (data) => relaying ? upstream.add(data) : held.add(data),
+            onError: (Object _) {
+              if (!closed.isCompleted) closed.complete();
+            },
+            onDone: () {
+              if (!closed.isCompleted) closed.complete();
+              upstream.destroy();
+            },
+          );
+          upstream.listen((data) {
+            try {
+              inbound.add(data);
+            } on Object {
+              // The client side is already gone.
+            }
+          }, onError: (Object _) {});
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+          relaying = true;
+          held.forEach(upstream.add);
+        });
+        addTearDown(() async {
+          for (final socket in open) {
+            socket.destroy();
+          }
+          await relay.close();
+        });
+        final client = PathSelectingClient(
+          context: ctx,
+          securityContext: trust,
+          connectionTimeout: const Duration(milliseconds: 300),
+          connector: (a, p) =>
+              Socket.startConnect(InternetAddress.loopbackIPv4, relay.port),
+        );
+        await expectLater(
+          client.get(Uri.parse('https://localhost:${tls.port}/')),
+          throwsA(anything),
+        );
+        // Without the check after the handshake the late TLS socket would
+        // stay open, unused, until the server timed it out.
+        await closed.future.timeout(const Duration(seconds: 5));
+        client.close();
+      });
+
+      test('a slower pq_tunnel answer beats a faster public_tls one', () async {
+        if (skip != null) return;
+        final dialled = <String>[];
+        final client = PathSelectingClient(
+          context: () => ctx(vpn: _vpn('pq_psk', ['10.8.0.0/24'])),
+          securityContext: trust,
+          // DNS lists the public address first.
+          resolve: (_) async => [_ip('203.0.113.5'), _ip('10.8.0.7')],
+          connector: (a, p) async {
+            dialled.add(a.address);
+            if (a.address == '10.8.0.7') {
+              await Future<void>.delayed(const Duration(milliseconds: 400));
+            }
+            return Socket.startConnect(InternetAddress.loopbackIPv4, tls.port);
+          },
+        );
+        final r = await client.get(Uri.parse('https://localhost:${tls.port}/'));
+        expect(r.body, 'secure');
+        expect(dialled, ['10.8.0.7']);
+        expect(client.lastDecision!.path, InferencePath.pqTunnel);
         client.close();
       });
     });
