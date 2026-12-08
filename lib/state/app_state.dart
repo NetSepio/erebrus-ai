@@ -361,14 +361,18 @@ class AppState extends ChangeNotifier {
     unawaited(_persistActiveModel());
   }
 
-  void selectConnectionModel(ModelConnection connection, String modelId) {
-    selectedModel = modelId;
+  Future<void> selectConnectionModel(
+    ModelConnection connection,
+    String modelId, {
+    String? modelName,
+  }) {
+    selectedModel = modelName ?? modelId;
     selectedModelId = modelId;
     selectedModelVariantId = '';
     selectedModelQuant = connection.provider.isLocal ? 'NETWORK' : 'CLOUD';
     selectedNetworkNodeId = connection.nodeId;
     notifyListeners();
-    unawaited(_persistActiveModel());
+    return _persistActiveModel();
   }
 
   void clearSelectedModelIf(String modelId) {

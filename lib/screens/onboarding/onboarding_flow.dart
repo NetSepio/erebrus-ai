@@ -6,6 +6,7 @@ import 'package:material_symbols_icons/symbols.dart';
 import '../../data/catalog_service.dart';
 import '../../data/model_catalog.dart';
 import '../../data/model_connection.dart';
+import '../../services/connection_service.dart';
 import '../../services/device_info_service.dart';
 import '../../services/backend_probe_service.dart';
 import '../../services/inference_planner.dart';
@@ -25,9 +26,10 @@ import '../settings/connections_settings.dart';
 
 /// Cross-platform onboarding with an optional model source.
 class OnboardingFlow extends StatefulWidget {
-  const OnboardingFlow({super.key, this.discovery});
+  const OnboardingFlow({super.key, this.discovery, this.connections});
 
   final NodeDiscoveryService? discovery;
+  final ConnectionService? connections;
 
   @override
   State<OnboardingFlow> createState() => _OnboardingFlowState();
@@ -100,6 +102,7 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
     if (_pickingModel) {
       return _ModelSetupPage(
         discovery: widget.discovery ?? NodeDiscoveryService.instance,
+        connections: widget.connections ?? ConnectionService.instance,
       );
     }
 
@@ -291,9 +294,10 @@ class _StoryPage extends StatelessWidget {
 }
 
 class _ModelSetupPage extends StatefulWidget {
-  const _ModelSetupPage({required this.discovery});
+  const _ModelSetupPage({required this.discovery, required this.connections});
 
   final NodeDiscoveryService discovery;
+  final ConnectionService connections;
 
   @override
   State<_ModelSetupPage> createState() => _ModelSetupPageState();
@@ -301,6 +305,55 @@ class _ModelSetupPage extends StatefulWidget {
 
 class _ModelSetupPageState extends State<_ModelSetupPage> {
   bool _rescanning = false;
+  bool _pairing = false;
+  String? _pairingError;
+
+  Future<void> _useNearbyModel(
+    DiscoveredNode node,
+    DiscoveredNodeModel model,
+  ) async {
+    if (_pairing) return;
+    final app = AppScope.of(context);
+    if (!node.needsPairing) {
+      app.selectNetworkModel(node, model);
+      app.completeOnboarding();
+      return;
+    }
+
+    setState(() {
+      _pairing = true;
+      _pairingError = null;
+    });
+    try {
+      final connection = await widget.connections.pairDiscoveredModel(
+        node,
+        model,
+      );
+      if (!mounted) return;
+      await app.selectConnectionModel(
+        connection,
+        model.id,
+        modelName: model.name,
+      );
+      if (mounted) app.completeOnboarding();
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _pairingError = error is ConnectionException
+            ? error.message
+            : 'Could not pair with ${node.name}. Rescan or connect manually.';
+      });
+    } finally {
+      if (mounted) setState(() => _pairing = false);
+    }
+  }
+
+  List<DiscoveredNodeModel> _modelChoices(DiscoveredNode node) =>
+      node.models.isNotEmpty
+      ? node.models
+      : node.needsPairing && node.accessToken.isNotEmpty
+      ? node.advertisedModels
+      : const [];
 
   Future<void> _rescan() async {
     setState(() => _rescanning = true);
@@ -383,7 +436,9 @@ class _ModelSetupPageState extends State<_ModelSetupPage> {
                               ),
                             ),
                             TextButton(
-                              onPressed: _rescanning ? null : _rescan,
+                              onPressed: _rescanning || _pairing
+                                  ? null
+                                  : _rescan,
                               child: const Text('Rescan'),
                             ),
                           ],
@@ -399,8 +454,22 @@ class _ModelSetupPageState extends State<_ModelSetupPage> {
                               color: AppColors.textSecondary,
                             ),
                           ),
+                        if (nodes.any(
+                          (node) =>
+                              node.needsPairing &&
+                              _modelChoices(node).isNotEmpty,
+                        ))
+                          const Text(
+                            'Choosing a model pairs with its computer.',
+                          ),
+                        if (_pairing) const LinearProgressIndicator(),
+                        if (_pairingError case final error?)
+                          Text(
+                            error,
+                            style: const TextStyle(color: AppColors.danger),
+                          ),
                         for (final node in nodes) ...[
-                          if (node.models.isEmpty)
+                          if (_modelChoices(node).isEmpty)
                             ListTile(
                               contentPadding: EdgeInsets.zero,
                               title: Text(node.name),
@@ -412,7 +481,7 @@ class _ModelSetupPageState extends State<_ModelSetupPage> {
                                               ? 'Loading models…'
                                               : 'This device has no shared models.'),
                               ),
-                              trailing: node.needsPairing
+                              trailing: node.needsPairing && !_pairing
                                   ? TextButton(
                                       onPressed: () => _openConnections(
                                         ConnectionProvider.erebrus,
@@ -422,18 +491,20 @@ class _ModelSetupPageState extends State<_ModelSetupPage> {
                                     )
                                   : null,
                             ),
-                          for (final model in node.models)
+                          for (final model in _modelChoices(node))
                             ListTile(
                               contentPadding: EdgeInsets.zero,
                               title: Text(model.name),
                               subtitle: Text(node.name),
+                              onTap: _pairing
+                                  ? null
+                                  : () => _useNearbyModel(node, model),
                               trailing: AccentChip(
                                 'Use',
                                 icon: Symbols.chat,
-                                onTap: () {
-                                  app.selectNetworkModel(node, model);
-                                  app.completeOnboarding();
-                                },
+                                onTap: _pairing
+                                    ? null
+                                    : () => _useNearbyModel(node, model),
                               ),
                             ),
                         ],
@@ -444,8 +515,9 @@ class _ModelSetupPageState extends State<_ModelSetupPage> {
                 Align(
                   alignment: Alignment.centerLeft,
                   child: TextButton(
-                    onPressed: () =>
-                        _openConnections(ConnectionProvider.erebrus),
+                    onPressed: _pairing
+                        ? null
+                        : () => _openConnections(ConnectionProvider.erebrus),
                     child: const Text('Connect manually'),
                   ),
                 ),
@@ -456,20 +528,26 @@ class _ModelSetupPageState extends State<_ModelSetupPage> {
                   title: const Text('Run on this device'),
                   subtitle: const Text('Download a model to use offline.'),
                   trailing: const Icon(Symbols.chevron_right),
-                  onTap: () => Navigator.of(context).push<void>(
-                    MaterialPageRoute(builder: (_) => const FirstModelPage()),
-                  ),
+                  onTap: _pairing
+                      ? null
+                      : () => Navigator.of(context).push<void>(
+                          MaterialPageRoute(
+                            builder: (_) => const FirstModelPage(),
+                          ),
+                        ),
                 ),
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Symbols.cloud),
                   title: const Text('Connect a cloud provider'),
                   trailing: const Icon(Symbols.chevron_right),
-                  onTap: () => _openConnections(ConnectionProvider.openAi),
+                  onTap: _pairing
+                      ? null
+                      : () => _openConnections(ConnectionProvider.openAi),
                 ),
                 const SizedBox(height: 12),
                 TextButton(
-                  onPressed: app.completeOnboarding,
+                  onPressed: _pairing ? null : app.completeOnboarding,
                   child: const Text('Skip for now'),
                 ),
               ],

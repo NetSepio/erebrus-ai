@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:erebrus_ai/app.dart';
@@ -6,11 +7,15 @@ import 'package:erebrus_ai/data/catalog_service.dart';
 import 'package:erebrus_ai/data/model_catalog.dart';
 import 'package:erebrus_ai/org/org_state.dart';
 import 'package:erebrus_ai/screens/onboarding/onboarding_flow.dart';
+import 'package:erebrus_ai/services/connection_service.dart';
 import 'package:erebrus_ai/services/node_discovery_service.dart';
 import 'package:erebrus_ai/state/app_state.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -153,6 +158,75 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getBool('onboarding_complete'), isTrue);
     expect(prefs.getString('selected_network_node_id'), 'mac');
+  });
+
+  testWidgets('one model tap pairs with a fresh Mac and completes setup', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    const first = DiscoveredNodeModel(id: 'small', name: 'SmolLM2');
+    const second = DiscoveredNodeModel(id: 'larger', name: 'Qwen');
+    final discovery = NodeDiscoveryService.testing([
+      const DiscoveredNode(
+        id: 'mac',
+        name: 'My Mac',
+        host: '192.168.1.20',
+        port: 11434,
+        accessToken: 'ere_lan_test',
+        needsPairing: true,
+        advertisedModels: [first, second],
+      ),
+    ]);
+    final requests = <http.Request>[];
+    final connections = ConnectionService(
+      client: MockClient((request) async {
+        requests.add(request);
+        return http.Response(
+          jsonEncode({
+            'data': [
+              {'id': first.id},
+              {'id': second.id},
+            ],
+          }),
+          200,
+        );
+      }),
+    );
+    final auth = WalletAuthController();
+    final orgState = OrgState(auth: auth);
+    final app = AppState(auth: auth, orgState: orgState);
+    addTearDown(discovery.dispose);
+    addTearDown(connections.dispose);
+    addTearDown(app.dispose);
+
+    await tester.pumpWidget(
+      AppScope(
+        state: app,
+        child: MaterialApp(
+          home: OnboardingFlow(discovery: discovery, connections: connections),
+        ),
+      ),
+    );
+    await tester.tap(find.text('SKIP'));
+    await tester.pumpAndSettle();
+
+    expect(find.text(first.name), findsOneWidget);
+    expect(find.text(second.name), findsOneWidget);
+    expect(requests, isEmpty);
+    expect(connections.pairedHostKeys, isEmpty);
+
+    await tester.tap(find.text(second.name));
+    await tester.pumpAndSettle();
+
+    expect(app.onboarded, isTrue);
+    expect(app.defaultModelId, isEmpty);
+    expect(app.selectedModelId, second.id);
+    expect(app.selectedModel, second.name);
+    expect(app.selectedNetworkNodeId, connections.connections.single.nodeId);
+    expect(connections.pairedHostKeys, {'192.168.1.20:11434'});
+    expect(requests.first.url.path, '/v1/models');
+    expect(requests.first.headers['authorization'], 'Bearer ere_lan_test');
+    expect(find.text('Connections'), findsNothing);
   });
 
   testWidgets('shows an unpaired device and prefills its connection', (

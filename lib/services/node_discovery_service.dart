@@ -148,6 +148,10 @@ class NodeDiscoveryService extends ChangeNotifier {
       host: host,
       port: service.port,
       accessToken: service.attributes[kMdnsAccessTokenAttribute]?.trim() ?? '',
+      advertisedModels: [
+        for (final model in decodeMdnsModelHints(service.attributes).entries)
+          DiscoveredNodeModel(id: model.key, name: model.value),
+      ],
       isLoadingModels: true,
     );
     _nodes.removeWhere((candidate) => candidate.id == node.id);
@@ -269,6 +273,7 @@ class DiscoveredNode {
     required this.port,
     this.accessToken = '',
     this.models = const [],
+    this.advertisedModels = const [],
     this.isLoadingModels = false,
     this.error,
     this.needsPairing = false,
@@ -280,6 +285,7 @@ class DiscoveredNode {
   final int port;
   final String accessToken;
   final List<DiscoveredNodeModel> models;
+  final List<DiscoveredNodeModel> advertisedModels;
   final bool isLoadingModels;
   final String? error;
   final bool needsPairing;
@@ -322,6 +328,7 @@ class DiscoveredNode {
     port: port,
     accessToken: accessToken,
     models: models ?? this.models,
+    advertisedModels: advertisedModels,
     isLoadingModels: isLoadingModels ?? this.isLoadingModels,
     error: error,
     needsPairing: needsPairing ?? this.needsPairing,

@@ -81,6 +81,29 @@ void main() {
       },
     );
 
+    test(
+      'advertises bounded model choices without including other metadata',
+      () {
+        final hints = encodeMdnsModelHints({
+          'smollm': 'SmolLM2',
+          'qwen': 'Qwen',
+          'too-large': 'ä' * 300,
+        });
+        expect(decodeMdnsModelHints(hints), {
+          'smollm': 'SmolLM2',
+          'qwen': 'Qwen',
+        });
+        expect(
+          decodeMdnsModelHints({
+            ...hints,
+            'model_bad': '{',
+            'access_token': 'private',
+          }),
+          {'smollm': 'SmolLM2', 'qwen': 'Qwen'},
+        );
+      },
+    );
+
     test('formats IPv6 model-list URLs correctly', () {
       const node = DiscoveredNode(
         id: 'peer',

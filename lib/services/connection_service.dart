@@ -98,10 +98,19 @@ class ConnectionService extends ChangeNotifier {
     return literal == null || !isThisDevice(literal);
   }
 
-  String _apiKeyFor(ModelConnection connection) =>
-      sendsApiKey(connection.provider, connection.apiBase)
-      ? _apiKeys[connection.id] ?? ''
-      : '';
+  String _apiKeyFor(ModelConnection connection) {
+    if (!sendsApiKey(connection.provider, connection.apiBase)) return '';
+    final peerId = connection.pairedNodeId;
+    final peer = peerId == null
+        ? null
+        : NodeDiscoveryService.instance.nodeById(peerId);
+    if (peer != null &&
+        peer.accessToken.isNotEmpty &&
+        _sameOrigin(peer.url, connection.baseUrl)) {
+      return peer.accessToken;
+    }
+    return _apiKeys[connection.id] ?? '';
+  }
 
   /// Whether Load/Offload can work for this connection right now. A
   /// llama.cpp server outside router mode keeps its single model loaded.
@@ -190,6 +199,7 @@ class ConnectionService extends ChangeNotifier {
     int? maxTokensLimit,
     required List<String> modelIds,
     String? apiKey,
+    String? pairedNodeId,
   }) async {
     final normalizedUrl = normalizeBaseUrl(baseUrl);
     final existing = id == null ? null : byId(id);
@@ -208,6 +218,7 @@ class ConnectionService extends ChangeNotifier {
             baseUrl: normalizedUrl,
             maxTokensLimit: maxTokensLimit,
             modelIds: _dedupe(modelIds),
+            pairedNodeId: pairedNodeId,
             createdAt: DateTime.now(),
           )
         : existing.copyWith(
@@ -216,18 +227,67 @@ class ConnectionService extends ChangeNotifier {
             baseUrl: normalizedUrl,
             maxTokensLimit: () => maxTokensLimit,
             modelIds: _dedupe(modelIds),
+            pairedNodeId: () =>
+                pairedNodeId ??
+                (apiKey == null &&
+                        provider == existing.provider &&
+                        _sameOrigin(existing.baseUrl, normalizedUrl)
+                    ? existing.pairedNodeId
+                    : null),
           );
+    if (apiKey != null) await _writeApiKey(connection.id, apiKey.trim());
     final index = _connections.indexWhere((item) => item.id == connection.id);
     if (index >= 0) {
       _connections[index] = connection;
     } else {
       _connections.add(connection);
     }
-    if (apiKey != null) await _writeApiKey(connection.id, apiKey.trim());
     notifyListeners();
     await _persist();
     unawaited(refresh(connection));
     return connection;
+  }
+
+  /// Called only after the user chooses a model on a discovered device.
+  Future<ModelConnection> pairDiscoveredModel(
+    DiscoveredNode node,
+    DiscoveredNodeModel model,
+  ) async {
+    if (node.accessToken.isEmpty) {
+      throw const ConnectionException(
+        'This device needs its API key. Connect manually to continue.',
+      );
+    }
+    final baseUrl = '${node.url}/v1';
+    const provider = ConnectionProvider.erebrus;
+    // The advertised model is a hint. Verify it using the existing path
+    // policy and the short-lived credential before saving the connection.
+    final models = await fetchAvailableModels(
+      provider: provider,
+      baseUrl: baseUrl,
+      apiKey: node.accessToken,
+    );
+    if (!models.any((entry) => entry.id == model.id)) {
+      throw const ConnectionException(
+        'This model is no longer shared. Rescan and choose another model.',
+      );
+    }
+    final existing = enabledConnections
+        .where(
+          (connection) =>
+              connection.pairedNodeId == node.id &&
+              _sameOrigin(connection.baseUrl, baseUrl),
+        )
+        .firstOrNull;
+    return save(
+      id: existing?.id,
+      provider: provider,
+      name: node.name,
+      baseUrl: baseUrl,
+      modelIds: [...?existing?.modelIds, model.id],
+      apiKey: node.accessToken,
+      pairedNodeId: node.id,
+    );
   }
 
   Future<void> setEnabled(String id, bool enabled) async {
@@ -259,11 +319,11 @@ class ConnectionService extends ChangeNotifier {
       }
       return;
     }
-    _apiKeys[id] = value;
     await ErebrusSecureStorage.instance.write(
       key: _apiKeyStorageKey(id),
       value: value,
     );
+    _apiKeys[id] = value;
   }
 
   static bool _sameOrigin(String a, String b) {
@@ -399,10 +459,7 @@ class ConnectionService extends ChangeNotifier {
     _refreshing.add(connection.id);
     notifyListeners();
     try {
-      final models = await _listModels(
-        connection,
-        _apiKeyFor(connection),
-      );
+      final models = await _listModels(connection, _apiKeyFor(connection));
       _models[connection.id] = {for (final model in models) model.id: model};
       _errors.remove(connection.id);
     } on Object catch (error) {

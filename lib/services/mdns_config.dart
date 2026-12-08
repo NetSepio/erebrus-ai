@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -12,6 +13,49 @@ const kMdnsNodeIdAttribute = 'node_id';
 const kMdnsProtocolAttribute = 'protocol';
 const kMdnsAccessTokenAttribute = 'access_token';
 const kMdnsProtocolVersion = '1';
+
+const _modelHintPrefix = 'model_';
+// Leave room in the DNS-SD record for the node identity and access token.
+const _modelHintBudget = 850;
+const _maxTxtEntryBytes = 255;
+
+/// Advertises basic model choices without opening the authenticated model API.
+Map<String, String> encodeMdnsModelHints(Map<String, String> models) {
+  final attributes = <String, String>{};
+  var remaining = _modelHintBudget;
+  for (final model in models.entries) {
+    final key = '$_modelHintPrefix${attributes.length}';
+    final value = jsonEncode([model.key, model.value]);
+    final size = utf8.encode('$key=$value').length;
+    if (size > _maxTxtEntryBytes || size + 1 > remaining) continue;
+    attributes[key] = value;
+    remaining -= size + 1;
+  }
+  return attributes;
+}
+
+Map<String, String> decodeMdnsModelHints(Map<String, String> attributes) {
+  final models = <String, String>{};
+  var remaining = _modelHintBudget;
+  for (final field in attributes.entries) {
+    if (!field.key.startsWith(_modelHintPrefix)) continue;
+    final size = utf8.encode('${field.key}=${field.value}').length;
+    if (size > _maxTxtEntryBytes || size + 1 > remaining) continue;
+    remaining -= size + 1;
+    try {
+      final decoded = jsonDecode(field.value);
+      if (decoded case [
+        final String id,
+        final String name,
+      ] when id.trim().isNotEmpty && name.trim().isNotEmpty) {
+        models.putIfAbsent(id, () => name);
+      }
+    } on FormatException {
+      // Ignore malformed records from other devices.
+    }
+  }
+  return models;
+}
 
 const _nodeIdPreference = 'erebrus_lan_node_id';
 Future<MdnsNodeIdentity>? _identityFuture;
