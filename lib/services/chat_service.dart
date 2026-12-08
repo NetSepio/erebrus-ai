@@ -17,6 +17,7 @@ import 'model_download_service.dart';
 import 'model_package_service.dart';
 import 'network_inference_service.dart';
 import 'node_discovery_service.dart';
+import 'path/quantum_path.dart';
 import 'storage_service.dart';
 import 'tools/agent_tools.dart';
 
@@ -217,6 +218,7 @@ class ChatService extends ChangeNotifier {
     final raw = StringBuffer();
     assistant.activity.clear();
     assistant.sources.clear();
+    assistant.pathStatus = null;
     try {
       final tools = webTools ? availableAgentTools() : const <AgentTool>[];
       final target = networkNodeId.isEmpty
@@ -308,6 +310,7 @@ class ChatService extends ChangeNotifier {
     MockPersona? persona, {
     required String networkNodeId,
     List<NetworkChatTurn> history = const [],
+    PathListener? onPath,
   }) async {
     if (kIsWeb || _inTest) {
       return Stream.fromIterable(['Test mode: no inference.']);
@@ -326,6 +329,7 @@ class ChatService extends ChangeNotifier {
         target: target,
         prompt: prompt,
         history: history,
+        onPath: onPath,
         systemPrompt: persona?.systemPrompt ?? '',
         maxOutputTokens: persona?.maxTokens ?? 768,
         temperature: persona?.temperature ?? 0.7,
@@ -377,6 +381,12 @@ class ChatService extends ChangeNotifier {
     }
   }
 
+  /// The path this turn's request took, or why it was refused (A3). Only a
+  /// decision made for this turn is recorded: a turn that fails before its
+  /// request is decided keeps no path status.
+  void _recordPath(ChatMessage assistant, PathDecision decision) =>
+      assistant.pathStatus = decision.toStatusJson();
+
   Future<void> _generatePlain({
     required String sid,
     required ChatMessage assistant,
@@ -394,6 +404,7 @@ class ChatService extends ChangeNotifier {
       history: networkNodeId.isEmpty
           ? const []
           : _historyBefore(sid, assistant),
+      onPath: (decision) => _recordPath(assistant, decision),
     );
     await for (final chunk in stream) {
       raw.write(chunk);
@@ -434,6 +445,7 @@ class ChatService extends ChangeNotifier {
           context: context,
           systemPrompt: persona?.systemPrompt ?? '',
           history: _historyBefore(sid, assistant),
+          onPath: (decision) => _recordPath(assistant, decision),
           maxOutputTokens: persona?.maxTokens ?? 768,
           temperature: persona?.temperature ?? 0.7,
           topP: persona?.topP ?? 0.9,
@@ -590,6 +602,7 @@ class ChatMessage {
     this.truncated = false,
     List<ToolActivity>? activity,
     List<SourceRef>? sources,
+    this.pathStatus,
   }) : activity = activity ?? [],
        sources = sources ?? [];
 
@@ -606,6 +619,11 @@ class ChatMessage {
 
   /// Web pages cited by the answer, numbered to match its [n] references.
   final List<SourceRef> sources;
+
+  /// For a network answer: `{path, policy_satisfied, reason, policy_version}`
+  /// for the connection the request used, or for the refusal (docs/PQ_PLAN.md
+  /// A3). Connection evidence from this client, not attestation of the host.
+  Map<String, Object?>? pathStatus;
 
   ChatMessage.user(String text)
     : this(id: const Uuid().v4(), isUser: true, text: text);
@@ -631,6 +649,7 @@ class ChatMessage {
       for (final item in json['sources'] as List? ?? const [])
         if (item is Map) SourceRef.fromJson(item.cast<String, dynamic>()),
     ],
+    pathStatus: (json['path_status'] as Map?)?.cast<String, Object?>(),
   );
 
   Map<String, dynamic> toJson() => {
@@ -645,6 +664,7 @@ class ChatMessage {
       'activity': activity.map((step) => step.toJson()).toList(),
     if (sources.isNotEmpty)
       'sources': sources.map((source) => source.toJson()).toList(),
+    if (pathStatus != null) 'path_status': pathStatus,
   };
 }
 

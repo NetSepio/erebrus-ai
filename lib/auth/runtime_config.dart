@@ -60,6 +60,12 @@ class RuntimeConfig {
 
   static bool get hasGoogleSignIn => googleServerClientId.isNotEmpty;
 
+  /// Google iOS client id; see [kGoogleIosClientId]. Required on iOS only.
+  static String get googleIosClientId => _firstNonEmpty([
+    _values['GOOGLE_IOS_CLIENT_ID'],
+    kGoogleIosClientId,
+  ]);
+
   /// Apple Services id for web/Android relay flow.
   static String get appleServiceId =>
       _firstNonEmpty([kAppleServiceId, _values['APPLE_SERVICE_ID']]);

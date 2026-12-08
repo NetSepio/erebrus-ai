@@ -279,6 +279,8 @@ build_ios() {
   info "iOS IPA (App Store / TestFlight)"
   require_cmd xcodebuild
   ensure_spm_platform_versions
+  # Google sign-in's URL scheme, from GOOGLE_IOS_CLIENT_ID in .env.
+  ./scripts/write-google-ios-xcconfig.sh
 
   local define_args
   define_args="$(dart_define_args)"

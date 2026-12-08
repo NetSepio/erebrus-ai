@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
@@ -13,8 +14,32 @@ import 'runtime_config.dart';
 
 /// Whether native Google sign-in can run: a server client id is configured and
 /// the platform is supported (Android / iOS).
-bool get googleSignInSupported =>
-    RuntimeConfig.hasGoogleSignIn && (Platform.isAndroid || Platform.isIOS);
+///
+/// iOS additionally needs its own client id. GIDSignIn raises an Objective-C
+/// exception when asked to sign in without one, and an ObjC exception crossing
+/// a platform channel is not catchable in Dart -- the app terminates. Reporting
+/// "unsupported" hides the button instead, which is how an unconfigured
+/// provider is meant to behave here.
+bool get googleSignInSupported => googleSignInSupportedFor(
+  isAndroid: Platform.isAndroid,
+  isIOS: Platform.isIOS,
+  hasServerClientId: RuntimeConfig.hasGoogleSignIn,
+  hasIosClientId: RuntimeConfig.googleIosClientId.isNotEmpty,
+);
+
+/// The platform rule behind [googleSignInSupported], free of `dart:io` so the
+/// iOS branch is reachable from a test on any host.
+@visibleForTesting
+bool googleSignInSupportedFor({
+  required bool isAndroid,
+  required bool isIOS,
+  required bool hasServerClientId,
+  required bool hasIosClientId,
+}) {
+  if (!hasServerClientId) return false;
+  if (isIOS) return hasIosClientId;
+  return isAndroid;
+}
 
 /// Whether Apple sign-in can run: native on iOS/macOS, or a configured Services
 /// id elsewhere.
@@ -29,9 +54,46 @@ Future<bool> appleSignInSupported() async {
   return RuntimeConfig.appleServiceId.isNotEmpty;
 }
 
+/// Google's REVERSED_CLIENT_ID: the dot-separated parts of [clientId] in
+/// reverse order (`com.googleusercontent.apps.<id>`).
+@visibleForTesting
+String googleReversedClientId(String clientId) =>
+    clientId.split('.').reversed.join('.');
+
+/// Whether this iOS build registers [scheme] in its Info.plist. GIDSignIn
+/// raises the same uncatchable Objective-C exception when the reversed client
+/// id scheme is missing, as in a build made without
+/// scripts/write-google-ios-xcconfig.sh. An unknown answer counts as missing.
+@visibleForTesting
+Future<bool> iosRegistersUrlScheme(String scheme) async {
+  try {
+    return await const MethodChannel(
+          'erebrus.ai/device_info',
+        ).invokeMethod<bool>('hasUrlScheme', scheme) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}
+
 /// Runs the Google sign-in sheet and returns an id_token, or null if cancelled.
 Future<String?> googleIdToken() async {
+  final iosClientId = RuntimeConfig.googleIosClientId;
+  if (Platform.isIOS && iosClientId.isEmpty) {
+    // Belt and braces: googleSignInSupported already hides the button. Reaching
+    // the plugin without a client id crashes the process, so fail in Dart.
+    throw const SocialLoginException(
+      'Google sign-in is not configured for iOS',
+    );
+  }
+  if (Platform.isIOS &&
+      !await iosRegistersUrlScheme(googleReversedClientId(iosClientId))) {
+    throw const SocialLoginException(
+      'Google sign-in is not set up in this iOS build',
+    );
+  }
   final google = GoogleSignIn(
+    clientId: Platform.isIOS && iosClientId.isNotEmpty ? iosClientId : null,
     serverClientId: RuntimeConfig.googleServerClientId.isNotEmpty
         ? RuntimeConfig.googleServerClientId
         : null,

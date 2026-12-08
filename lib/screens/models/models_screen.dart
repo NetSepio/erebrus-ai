@@ -2588,7 +2588,9 @@ class _LocalModelCard extends StatelessWidget {
                   const SizedBox(width: 7),
                   Expanded(
                     child: Text(
-                      '${model.name.toUpperCase()} IS SHARED ON YOUR LOCAL NETWORK',
+                      LocalServerService.instance.reachableFromNetwork
+                          ? '${model.name.toUpperCase()} IS SHARED ON YOUR LOCAL NETWORK'
+                          : '${model.name.toUpperCase()} IS SERVED ON THIS DEVICE ONLY',
                       style: AppText.mono(
                         9.5,
                         weight: FontWeight.w600,

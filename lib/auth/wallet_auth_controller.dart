@@ -21,12 +21,43 @@ import 'social_login.dart';
 import 'solana_mobile_wallet.dart';
 import 'user_org_invite.dart';
 import 'user_profile.dart';
+import '../services/path/path_services.dart';
 
 const kSessionExpiredMessage = 'Your session expired. Please sign in again.';
 const kAccountSuspendedMessage =
     'This account is suspended. Contact Erebrus support for help.';
 
 /// Wallet login via MWA on Solana Mobile, Reown elsewhere, and gateway v2 auth.
+/// What [WalletAuthController.openWalletModal] should do with AppKit's current
+/// state.
+enum WalletModalAction {
+  /// No modal yet, or Reown has not finished starting.
+  notReady,
+
+  /// AppKit still believes a modal is open. It cannot be: a presented modal
+  /// covers the button that reaches this code. Handing that state back to
+  /// `openModalView()` makes AppKit call `closeModal()`, which pops the root
+  /// navigator whether or not a modal route is on it -- popping the page
+  /// instead. Rebuild the modal first, then open.
+  rebuildThenOpen,
+
+  /// Clean state; open directly.
+  open,
+}
+
+/// The rule behind [WalletAuthController.openWalletModal], kept separate from
+/// AppKit so it can be exercised without one.
+@visibleForTesting
+WalletModalAction walletModalActionFor({
+  required bool hasModal,
+  required bool ready,
+  required bool isOpen,
+}) {
+  if (!hasModal || !ready) return WalletModalAction.notReady;
+  if (isOpen) return WalletModalAction.rebuildThenOpen;
+  return WalletModalAction.open;
+}
+
 class WalletAuthController extends ChangeNotifier {
   WalletAuthController({
     GatewayAuthClient? authClient,
@@ -58,6 +89,7 @@ class WalletAuthController extends ChangeNotifier {
   final AuthSessionStore _store;
   late final AuthSessionRepository sessions;
   String? _sessionIdentity;
+  String? _claimedOwner;
   String? get sessionIdentity => _sessionIdentity;
 
   ReownAppKitModal? appKitModal;
@@ -180,7 +212,10 @@ class WalletAuthController extends ChangeNotifier {
   }
 
   /// Initializes Reown AppKit once a [BuildContext] is available.
-  Future<void> initReown(BuildContext context) async {
+  ///
+  /// [force] rebuilds the modal even for the context it already holds, which is
+  /// how [openWalletModal] clears AppKit state that a failed open left behind.
+  Future<void> initReown(BuildContext context, {bool force = false}) async {
     if (!usesReown) {
       reownReady = false;
       notifyListeners();
@@ -193,7 +228,7 @@ class WalletAuthController extends ChangeNotifier {
       debugPrint('[Reown] init skipped — REOWN_PROJECT_ID not in build env');
       return;
     }
-    if (appKitModal?.modalContext == context) {
+    if (!force && appKitModal?.modalContext == context) {
       reownReady = true;
       notifyListeners();
       return;
@@ -447,13 +482,34 @@ class WalletAuthController extends ChangeNotifier {
     }
   }
 
-  Future<void> openWalletModal() async {
+  Future<void> openWalletModal([BuildContext? context]) async {
     authError = null;
     notifyListeners();
-    if (appKitModal == null || !reownReady) {
+    final action = walletModalActionFor(
+      hasModal: appKitModal != null,
+      ready: reownReady,
+      isOpen: appKitModal?.isOpen ?? false,
+    );
+    if (action == WalletModalAction.notReady) {
       authError = 'Wallet connect is still starting — try again in a moment';
       notifyListeners();
       return;
+    }
+    if (action == WalletModalAction.rebuildThenOpen) {
+      // A stale isOpen makes AppKit pop the root route, so the modal is rebuilt.
+      debugPrint('[Reown] stale isOpen before open — rebuilding modal');
+      final rebuildContext = context ?? appKitModal!.modalContext;
+      if (rebuildContext == null || !rebuildContext.mounted) {
+        authError = 'Wallet connect needs a moment — reopen this screen';
+        notifyListeners();
+        return;
+      }
+      await initReown(rebuildContext, force: true);
+      if (appKitModal == null || !reownReady || appKitModal!.isOpen) {
+        authError = 'Wallet connect is still starting — try again in a moment';
+        notifyListeners();
+        return;
+      }
     }
     await appKitModal!.openModalView();
   }
@@ -646,9 +702,16 @@ class WalletAuthController extends ChangeNotifier {
 
   Future<void> signOut() async {
     authError = null;
+    // Drop any profile fetch still in flight so it cannot write a policy
+    // after this account is gone.
+    _profileFetchId++;
+    isLoadingProfile = false;
     final mwaToken = _mwaAuthToken;
     DesktopWebAuth.clearPendingState();
     final confirmed = await sessions.logout();
+    // The workspace policy belonged to this account. It is forgotten only
+    // here: a session that ends on its own keeps it in force.
+    await _queuePolicyWrite(PathServices.policy.clear);
     if (!confirmed) {
       authError =
           'Signed out on this device. Remote session revocation is unconfirmed; connect and sign in again to manage your sessions.';
@@ -722,8 +785,34 @@ class WalletAuthController extends ChangeNotifier {
   }
 
   void _sessionChanged(StoredAuthSession? stored) {
+    final previousIdentity = _sessionIdentity;
     final accountChanged = stored?.generation != _sessionIdentity;
     _sessionIdentity = stored?.generation;
+    if (stored == null || (accountChanged && previousIdentity != null)) {
+      _profileFetchedAt = null;
+      _profileFetchId++;
+      isLoadingProfile = false;
+    }
+    // Expiry is not sign-out. claimFor keeps the policy and rewrites the
+    // owner when this same session's user id is filled in.
+    if (stored == null) {
+      _claimedOwner = null;
+    } else {
+      final owner = stored.userId.isNotEmpty
+          ? stored.userId
+          : stored.walletAddress;
+      if (accountChanged || owner != _claimedOwner) {
+        _claimedOwner = owner;
+        unawaited(
+          _queuePolicyWrite(
+            () => PathServices.policy.claimFor(
+              owner,
+              generation: stored.generation,
+            ),
+          ),
+        );
+      }
+    }
     _token = stored?.token;
     _mwaAuthToken = stored?.mwaAuthToken;
     walletAddress = stored?.walletAddress ?? '';
@@ -778,6 +867,32 @@ class WalletAuthController extends ChangeNotifier {
     }
   }
 
+  /// How often an open app fetches the profile again for its workspace
+  /// policy (app.dart runs the timer, and also refreshes on resume).
+  static const policyRefreshInterval = Duration(minutes: 5);
+
+  DateTime? _profileFetchedAt;
+
+  /// Bumped for every profile fetch and on sign-out. A response applies only
+  /// while its id is still the latest.
+  int _profileFetchId = 0;
+
+  /// Profile writes run one at a time, in the order their fetches were
+  /// started. An older response cannot overwrite a newer policy.
+  Future<void> _profileWrite = Future<void>.value();
+
+  /// The workspace policy can change while the app stays open: a workspace
+  /// switches to `required`, or this account joins one. The profile carries
+  /// it, so it is fetched again unless a fetch started within [minAge].
+  Future<void> refreshPolicyIfDue({
+    Duration minAge = const Duration(minutes: 1),
+  }) async {
+    if (!isAuthenticated || isLoadingProfile) return;
+    final last = _profileFetchedAt;
+    if (last != null && DateTime.now().difference(last) < minAge) return;
+    await refreshProfile();
+  }
+
   Future<void> refreshProfile() async {
     final generation = sessions.generation;
     final token = _token;
@@ -786,23 +901,62 @@ class WalletAuthController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    final fetchId = ++_profileFetchId;
+    _profileFetchedAt = DateTime.now();
     isLoadingProfile = true;
     profileError = null;
     notifyListeners();
     try {
       final updated = await _authClient.fetchProfile(token);
-      if (generation != sessions.generation || !isAuthenticated) return;
-      userProfile = updated;
+      await _commitProfile(fetchId, generation, () async {
+        userProfile = updated;
+        await PathServices.policy.apply(updated.quantumPolicy);
+      });
     } on AuthException catch (e) {
-      if (generation != sessions.generation) return;
-      profileError = e.message;
+      await _commitProfile(fetchId, generation, () async {
+        profileError = e.message;
+        await PathServices.policy.markStale();
+      });
     } catch (e) {
-      if (generation != sessions.generation) return;
-      profileError = e.toString();
+      await _commitProfile(fetchId, generation, () async {
+        profileError = e.toString();
+        await PathServices.policy.markStale();
+      });
     } finally {
-      isLoadingProfile = false;
-      notifyListeners();
+      if (fetchId == _profileFetchId) {
+        isLoadingProfile = false;
+        notifyListeners();
+      }
     }
+  }
+
+  /// Runs [write] after every policy write queued before it, so a profile
+  /// response, an owner check and a sign-out apply in the order they began.
+  Future<void> _queuePolicyWrite(Future<void> Function() write) {
+    final done = _profileWrite.then((_) => write());
+    _profileWrite = done.then((_) {}, onError: (Object _, StackTrace _) {});
+    return done;
+  }
+
+  /// Runs [write] only if this fetch is still the latest for the same
+  /// signed-in account. A sign-out or another account that lands during the
+  /// write queues its own clear or owner check after it.
+  Future<void> _commitProfile(
+    int fetchId,
+    int generation,
+    Future<void> Function() write,
+  ) async {
+    await _queuePolicyWrite(() async {
+      if (fetchId != _profileFetchId ||
+          generation != sessions.generation ||
+          !isAuthenticated) {
+        return;
+      }
+      await write();
+      if (generation != sessions.generation || !isAuthenticated) {
+        userProfile = null;
+      }
+    });
   }
 
   Future<void> refreshAccountOrgInvites() async {
@@ -840,6 +994,8 @@ class WalletAuthController extends ChangeNotifier {
     try {
       await _authClient.acceptAccountOrgInvite(inviteId, token);
       await refreshAccountOrgInvites();
+      // The new workspace's policy applies now if it is stricter.
+      await refreshProfile();
     } on AuthException catch (e) {
       authError = e.message;
       notifyListeners();

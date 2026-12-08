@@ -31,6 +31,7 @@ cp env.example .env
 | `REOWN_PROJECT_ID` | Reown modal | Your Reown / WalletConnect project id. |
 | `EREBRUS_WEB_ORIGIN` | Desktop web login | Allowed origin for web auth (e.g. `https://erebrus.io`). |
 | `GOOGLE_SERVER_CLIENT_ID` | Google sign-in | Server-side OAuth client id. |
+| `GOOGLE_IOS_CLIENT_ID` | Google sign-in on iOS | iOS OAuth client id. Run `scripts/write-google-ios-xcconfig.sh` before an iOS build so the app registers its reversed client id URL scheme; without the id, Google sign-in is hidden on iOS. |
 | `APPLE_SERVICE_ID` | Apple sign-in | Apple service identifier. |
 | `APPLE_REDIRECT_URI` | Apple sign-in | Apple redirect URI. |
 | `GATEWAY_URL` | Gateway client | Erebrus gateway base URL. Defaults to `https://gateway.erebrus.io`. |

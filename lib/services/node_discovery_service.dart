@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 
 import 'local_server_service.dart';
 import 'mdns_config.dart';
+import 'path/path_selecting_client.dart';
+import 'path/path_services.dart';
 
 /// Discovers Erebrus AI nodes advertising `_erebrusai._tcp` on the LAN.
 class NodeDiscoveryService extends ChangeNotifier {
@@ -148,52 +150,56 @@ class NodeDiscoveryService extends ChangeNotifier {
     unawaited(_loadModels(node));
   }
 
+  /// Lists a discovered node's models. mDNS only finds the node: the request
+  /// goes through the path selector like any other, so an unpaired node is
+  /// refused (NOT_PAIRED) and its access token is never sent to it.
   Future<void> _loadModels(DiscoveredNode node) async {
     var models = const <DiscoveredNodeModel>[];
     String? failure;
+    final client = PathSelectingClient(
+      context: PathServices.context,
+      connectionTimeout: const Duration(seconds: 4),
+    );
     try {
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 4);
-      try {
-        final request = await client.getUrl(node.modelListUri);
-        request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-        if (node.accessToken.isNotEmpty) {
-          request.headers.set(
-            HttpHeaders.authorizationHeader,
-            'Bearer ${node.accessToken}',
-          );
+      final response = await client
+          .get(
+            node.modelListUri,
+            headers: {
+              'accept': 'application/json',
+              if (node.accessToken.isNotEmpty)
+                'authorization': 'Bearer ${node.accessToken}',
+            },
+          )
+          .timeout(const Duration(seconds: 8));
+      if (response.statusCode == HttpStatus.ok) {
+        final payload = jsonDecode(response.body);
+        final data = payload is Map ? payload['data'] : null;
+        if (data is List) {
+          models = data
+              .whereType<Map>()
+              .map(
+                (item) => DiscoveredNodeModel(
+                  id: (item['id'] ?? '').toString(),
+                  name: (item['name'] ?? item['id'] ?? '').toString(),
+                  parameterB: (item['parameter_b'] as num?)?.toDouble() ?? 0,
+                  architecture: (item['architecture'] ?? '').toString(),
+                  format: (item['format'] ?? '').toString(),
+                  quantization: (item['quantization'] ?? '').toString(),
+                ),
+              )
+              .where((model) => model.id.isNotEmpty)
+              .toList();
         }
-        final response = await request.close();
-        if (response.statusCode == HttpStatus.ok) {
-          final payload = jsonDecode(
-            await response.transform(utf8.decoder).join(),
-          );
-          final data = payload is Map ? payload['data'] : null;
-          if (data is List) {
-            models = data
-                .whereType<Map>()
-                .map(
-                  (item) => DiscoveredNodeModel(
-                    id: (item['id'] ?? '').toString(),
-                    name: (item['name'] ?? item['id'] ?? '').toString(),
-                    parameterB: (item['parameter_b'] as num?)?.toDouble() ?? 0,
-                    architecture: (item['architecture'] ?? '').toString(),
-                    format: (item['format'] ?? '').toString(),
-                    quantization: (item['quantization'] ?? '').toString(),
-                  ),
-                )
-                .where((model) => model.id.isNotEmpty)
-                .toList();
-          }
-        } else {
-          failure = 'Model list returned HTTP ${response.statusCode}';
-        }
-      } finally {
-        client.close(force: true);
+      } else {
+        failure = 'Model list returned HTTP ${response.statusCode}';
       }
+    } on PathBlockedException catch (blocked) {
+      failure = blocked.message;
     } catch (error) {
       debugPrint('[Discovery] model listing failed for ${node.url}: $error');
       failure = 'Node found, but its model list is unreachable';
+    } finally {
+      client.close();
     }
 
     final index = _nodes.indexWhere((item) => item.id == node.id);

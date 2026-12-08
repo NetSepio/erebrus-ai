@@ -128,7 +128,7 @@ void main() {
 
       await tester.tap(find.text('Local server').first);
       await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('Serve on local network'), findsOneWidget);
+      expect(find.text('Serve models'), findsOneWidget);
       expect(find.text('API key'), findsOneWidget);
 
       // Personas stay nested under General.
@@ -332,7 +332,7 @@ void main() {
       expect(find.text('Connections'), findsOneWidget);
       await tester.tap(find.text('Local server'));
       await tester.pumpAndSettle();
-      expect(find.text('Serve on local network'), findsOneWidget);
+      expect(find.text('Serve models'), findsOneWidget);
       expect(find.text('Default · ErebrusAI/models'), findsOneWidget);
       await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();

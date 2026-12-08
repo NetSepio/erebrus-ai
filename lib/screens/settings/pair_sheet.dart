@@ -52,7 +52,8 @@ class _PairContent extends StatelessWidget {
       animation: LocalServerService.instance,
       builder: (context, _) {
         final server = LocalServerService.instance;
-        final url = server.baseUrl;
+        // A loopback address is useless to another device.
+        final url = server.reachableFromNetwork ? server.baseUrl : null;
         return FutureBuilder<String>(
           future: server.apiKey,
           builder: (context, keySnapshot) {
@@ -108,7 +109,10 @@ class _PairContent extends StatelessWidget {
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    url?.toUpperCase() ?? 'NODE NOT SERVING',
+                    url?.toUpperCase() ??
+                        (server.isRunning
+                            ? 'LISTENING ON THIS DEVICE ONLY'
+                            : 'NODE NOT SERVING'),
                     style: AppText.mono(
                       12,
                       weight: FontWeight.w600,

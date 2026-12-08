@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -9,6 +10,9 @@ import 'package:uuid/uuid.dart';
 import '../data/model_connection.dart';
 import '../platform/secure_storage.dart';
 import 'node_discovery_service.dart';
+import 'path/path_selecting_client.dart';
+import 'path/path_services.dart';
+import 'path/quantum_path.dart';
 
 class ConnectionException implements Exception {
   const ConnectionException(this.message);
@@ -25,7 +29,16 @@ class ConnectionException implements Exception {
 /// Model lists and memory state are fetched live from each server, and
 /// providers that support it can load or offload models remotely.
 class ConnectionService extends ChangeNotifier {
-  ConnectionService({http.Client? client}) : _client = client ?? http.Client();
+  ConnectionService({http.Client? client})
+    : _client =
+          client ??
+          PathSelectingClient(
+            context: () => PathServices.context(alsoPaired: _probing),
+          );
+
+  /// The address the user is typing into the connection form counts as
+  /// paired while the form fetches its model list.
+  static final Set<String> _probing = {};
 
   static final ConnectionService instance = ConnectionService();
 
@@ -63,6 +76,33 @@ class ConnectionService extends ChangeNotifier {
 
   bool hasApiKey(String id) => (_apiKeys[id] ?? '').isNotEmpty;
 
+  /// [pairingKey]s of the hosts the user paired by saving a connection
+  /// (docs/PQ_PLAN.md A1). Disabled connections do not count.
+  Set<String> get pairedHostKeys => {
+    for (final connection in enabledConnections)
+      if (connection.apiBase.host.isNotEmpty)
+        pairingKey(connection.apiBase.host, effectivePort(connection.apiBase)),
+  };
+
+  /// A hosted provider's key (OpenAI, Anthropic, OpenRouter) is not attached
+  /// to a URL that is already plaintext or a literal address of this device.
+  /// A name that only resolves to this device is caught later: the request
+  /// is marked and [PathSelectingClient] drops the key when the path is
+  /// `local_plaintext`.
+  static bool sendsApiKey(ConnectionProvider provider, Uri base) {
+    if (!provider.requiresApiKey) return true;
+    if (base.scheme.toLowerCase() != 'https') return false;
+    final host = base.host.toLowerCase();
+    if (host == 'localhost' || host.endsWith('.localhost')) return false;
+    final literal = InternetAddress.tryParse(host);
+    return literal == null || !isThisDevice(literal);
+  }
+
+  String _apiKeyFor(ModelConnection connection) =>
+      sendsApiKey(connection.provider, connection.apiBase)
+      ? _apiKeys[connection.id] ?? ''
+      : '';
+
   /// Whether Load/Offload can work for this connection right now. A
   /// llama.cpp server outside router mode keeps its single model loaded.
   bool supportsModelControl(ModelConnection connection) =>
@@ -85,7 +125,17 @@ class ConnectionService extends ChangeNotifier {
           ),
   ];
 
+  /// Re-decides open requests to model servers (A1): ends any whose path the
+  /// current policy or paired set no longer allows.
+  void revalidatePaths() {
+    final client = _client;
+    if (client is PathSelectingClient) client.revalidate();
+  }
+
   Future<void> load() async {
+    // load() refreshes every enabled connection: the cached workspace policy
+    // must be in force before the first of those requests is decided.
+    await PathServices.policy.load();
     try {
       final preferences = await SharedPreferences.getInstance();
       final raw = preferences.getString(_storageKey);
@@ -143,6 +193,13 @@ class ConnectionService extends ChangeNotifier {
   }) async {
     final normalizedUrl = normalizeBaseUrl(baseUrl);
     final existing = id == null ? null : byId(id);
+    // A stored key belongs to the server it was entered for (A2). Moving the
+    // connection to another origin without a new key drops it.
+    if (existing != null &&
+        apiKey == null &&
+        !_sameOrigin(existing.baseUrl, normalizedUrl)) {
+      apiKey = '';
+    }
     final connection = existing == null
         ? ModelConnection(
             id: const Uuid().v4(),
@@ -209,6 +266,15 @@ class ConnectionService extends ChangeNotifier {
     );
   }
 
+  static bool _sameOrigin(String a, String b) {
+    final x = Uri.tryParse(a.trim());
+    final y = Uri.tryParse(b.trim());
+    if (x == null || y == null) return false;
+    return x.scheme.toLowerCase() == y.scheme.toLowerCase() &&
+        x.host.toLowerCase() == y.host.toLowerCase() &&
+        effectivePort(x) == effectivePort(y);
+  }
+
   static String normalizeBaseUrl(String value) {
     var url = value.trim();
     if (url.isEmpty) return url;
@@ -240,7 +306,7 @@ class ConnectionService extends ChangeNotifier {
       nodeName: connection.name,
       host: base.host,
       port: base.hasPort ? base.port : (base.scheme == 'https' ? 443 : 80),
-      accessToken: _apiKeys[connection.id] ?? '',
+      accessToken: _apiKeyFor(connection),
       modelId: modelId,
       modelName: modelId,
       apiBase: base,
@@ -273,8 +339,14 @@ class ConnectionService extends ChangeNotifier {
         ConnectionProvider.anthropic => {
           'x-api-key': apiKey,
           'anthropic-version': '2023-06-01',
+          if (provider.requiresApiKey)
+            PathSelectingClient.hostedCredentialHeader: '1',
         },
-        _ => {'authorization': 'Bearer $apiKey'},
+        _ => {
+          'authorization': 'Bearer $apiKey',
+          if (provider.requiresApiKey)
+            PathSelectingClient.hostedCredentialHeader: '1',
+        },
       },
     ..._providerHeaders(provider),
   };
@@ -298,7 +370,17 @@ class ConnectionService extends ChangeNotifier {
     if (probe.baseUrl.isEmpty) {
       throw const ConnectionException('Enter the server base URL first.');
     }
-    return _listModels(probe, apiKey);
+    final base = probe.apiBase;
+    final key = pairingKey(base.host, effectivePort(base));
+    final added = _probing.add(key);
+    try {
+      return await _listModels(
+        probe,
+        sendsApiKey(provider, base) ? apiKey : '',
+      );
+    } finally {
+      if (added) _probing.remove(key);
+    }
   }
 
   /// Refreshes live model state for a saved connection.
@@ -319,7 +401,7 @@ class ConnectionService extends ChangeNotifier {
     try {
       final models = await _listModels(
         connection,
-        _apiKeys[connection.id] ?? '',
+        _apiKeyFor(connection),
       );
       _models[connection.id] = {for (final model in models) model.id: model};
       _errors.remove(connection.id);
@@ -512,7 +594,7 @@ class ConnectionService extends ChangeNotifier {
       detail: previous?.detail ?? '',
     );
     notifyListeners();
-    final apiKey = _apiKeys[connection.id] ?? '';
+    final apiKey = _apiKeyFor(connection);
     final headers = _headers(connection.provider, apiKey, json: true);
     try {
       switch (connection.provider.control) {
@@ -696,6 +778,7 @@ class ConnectionService extends ChangeNotifier {
 
   static String _friendly(Object error, ModelConnection connection) {
     if (error is ConnectionException) return error.message;
+    if (error is PathBlockedException) return error.message;
     if (error is TimeoutException) {
       return 'No response from ${connection.hostLabel}. Is the server running?';
     }

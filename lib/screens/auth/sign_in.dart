@@ -205,7 +205,7 @@ class _SignInPageState extends State<SignInPage> {
                   label: auth.reownReady
                       ? 'Connect Wallet'
                       : 'Preparing Wallet…',
-                  onTap: auth.openWalletModal,
+                  onTap: () => auth.openWalletModal(context),
                 ),
                 if (!auth.reownReady &&
                     !auth.emailLoginAvailable &&

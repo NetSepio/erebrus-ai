@@ -6,6 +6,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 
 import '../state/app_state.dart';
 import '../navigation/shell_tab.dart';
+import '../services/local_server_service.dart';
 import '../services/transcription_service.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_text.dart';
@@ -471,8 +472,14 @@ class _CompactNodeStatus extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: serving ? 'Local node serving on LAN' : 'Local node paused',
+    return ListenableBuilder(
+      listenable: LocalServerService.instance,
+      builder: (context, child) => Tooltip(
+        message: serving
+            ? 'Local node: ${LocalServerService.instance.servingLabel.toLowerCase()}'
+            : 'Local node paused',
+        child: child,
+      ),
       child: Container(
         height: 46,
         decoration: BoxDecoration(
@@ -562,16 +569,26 @@ class _LocalNodeCard extends StatelessWidget {
                 glow: app.serving,
               ),
               const SizedBox(width: 7),
-              Text(
-                app.serving ? 'Serving on LAN' : 'Node paused',
-                style: AppText.grotesk(12.5, weight: FontWeight.w600),
+              ListenableBuilder(
+                listenable: LocalServerService.instance,
+                builder: (context, _) => Text(
+                  app.serving
+                      ? LocalServerService.instance.servingLabel
+                      : 'Node paused',
+                  style: AppText.grotesk(12.5, weight: FontWeight.w600),
+                ),
               ),
             ],
           ),
           const SizedBox(height: 4),
-          Text(
-            app.serving ? 'PORT 11434 · MDNS ON' : 'PORT 11434 · MDNS OFF',
-            style: AppText.mono(10, color: AppColors.textMuted),
+          ListenableBuilder(
+            listenable: LocalServerService.instance,
+            builder: (context, _) => Text(
+              app.serving
+                  ? LocalServerService.instance.portLabel
+                  : 'PORT ${LocalServerService.instance.port} · MDNS OFF',
+              style: AppText.mono(10, color: AppColors.textMuted),
+            ),
           ),
         ],
       ),

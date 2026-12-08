@@ -1,3 +1,5 @@
+import '../services/path/quantum_path.dart';
+
 /// Gateway account profile (`GET /api/v2/account/profile`).
 class UserProfile {
   const UserProfile({
@@ -9,6 +11,7 @@ class UserProfile {
     this.emailVerified = false,
     this.name,
     this.createdAt,
+    this.quantumPolicy,
   });
 
   final String id;
@@ -20,6 +23,9 @@ class UserProfile {
   final String? name;
   final DateTime? createdAt;
 
+  /// Workspace quantum policy (C3); null when the gateway predates it.
+  final QuantumPolicy? quantumPolicy;
+
   factory UserProfile.fromJson(Map<String, dynamic> j) => UserProfile(
     id: (j['id'] ?? '').toString(),
     walletAddress: j['wallet_address']?.toString(),
@@ -29,6 +35,7 @@ class UserProfile {
     emailVerified: j['email_verified'] == true,
     name: j['name']?.toString(),
     createdAt: _parseDateTime(j['created_at']),
+    quantumPolicy: QuantumPolicy.fromProfileJson(j),
   );
 
   static DateTime? _parseDateTime(dynamic v) {

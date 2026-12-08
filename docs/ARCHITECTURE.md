@@ -137,8 +137,23 @@ configurable port and exposes:
 - `POST /v1/chat/completions`
 - `POST /v1/completions`
 
-Desktop publishes `_erebrus-ai._tcp` via mDNS. Mobile browses the same service
+Desktop publishes `_erebrusai._tcp` via mDNS. Mobile browses the same service
 type and merges discovered models into the network tab.
+
+### Path selection and path status
+
+Every request to a model server goes through `PathSelectingClient`
+(`lib/services/path/`), which labels the connection `local_plaintext`,
+`public_tls`, `tunnel`, `pq_tunnel` or `blocked` before any byte is sent, and
+enforces the workspace quantum policy (`docs/PQ_PLAN.md`, A1). Plain HTTP goes
+only to this device or to a host saved in Settings → Connections; an mDNS
+advertisement alone is not enough. Each network answer in chat carries
+`path_status` (`{path, policy_satisfied, reason, policy_version}`) for the
+connection that request used. That status is connection evidence from this
+client: it says how this device reached the next hop and which policy allowed
+it. It does not attest anything about the inference host, its operator, its
+software, or what happens to the prompt after it arrives; a `pq_tunnel` path
+ends at the VPN node, and the inference host sees plaintext.
 
 ---
 
