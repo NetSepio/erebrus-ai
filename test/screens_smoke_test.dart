@@ -75,7 +75,7 @@ void main() {
   }
 
   group('desktop 1280x800', () {
-    testWidgets('desktop first launch requires onboarding and model setup', (
+    testWidgets('desktop first launch offers local model downloads', (
       tester,
     ) async {
       SharedPreferences.setMockInitialValues({});
@@ -84,7 +84,10 @@ void main() {
       expect(find.text('01 / PRIVATE AI'), findsOneWidget);
       await tester.tap(find.text('SKIP'));
       await tester.pumpAndSettle();
-      expect(find.text('04 / INSTALL YOUR ON-DEVICE AI'), findsOneWidget);
+      expect(find.text('04 / MODEL SETUP'), findsOneWidget);
+      expect(find.text('Nearby models'), findsOneWidget);
+      await tester.tap(find.text('Run on this device'));
+      await tester.pumpAndSettle();
       expect(find.text('AVAILABLE MODELS'), findsOneWidget);
       expect(find.text('RECOMMENDED'), findsOneWidget);
     });
@@ -262,7 +265,7 @@ void main() {
   });
 
   group('mobile 390x844', () {
-    testWidgets('story skip still requires default-model setup', (
+    testWidgets('story skip offers setup and model setup can be skipped', (
       tester,
     ) async {
       SharedPreferences.setMockInitialValues({});
@@ -271,14 +274,16 @@ void main() {
 
       await tester.tap(find.text('SKIP'));
       await tester.pumpAndSettle();
-      expect(find.text('04 / INSTALL YOUR ON-DEVICE AI'), findsOneWidget);
-      expect(find.text('START USING EREBRUS AI'), findsOneWidget);
-      expect(find.text('CONTINUE WITHOUT LOCAL AI'), findsNothing);
+      expect(find.text('04 / MODEL SETUP'), findsOneWidget);
+      await tester.tap(find.text('Skip for now'));
+      await tester.pumpAndSettle();
+      expect(find.text('CHAT'), findsOneWidget);
+      expect(find.text('Select model'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
-      SharedPreferences.setMockInitialValues({'onboarding_complete': true});
       await pumpApp(tester, const Size(390, 844));
-      expect(find.text('01 / PRIVATE AI'), findsOneWidget);
+      expect(find.text('CHAT'), findsOneWidget);
+      expect(find.text('Select model'), findsOneWidget);
     });
 
     testWidgets('shell content clears the system status bar', (tester) async {
@@ -290,7 +295,7 @@ void main() {
       );
     });
 
-    testWidgets('onboarding pages end in required model setup', (tester) async {
+    testWidgets('onboarding pages end in model setup choices', (tester) async {
       SharedPreferences.setMockInitialValues({});
       await pumpApp(tester, const Size(390, 844));
 
@@ -304,10 +309,12 @@ void main() {
       await tester.tap(find.text('Get started'));
       await tester.pumpAndSettle();
 
-      expect(find.text('04 / INSTALL YOUR ON-DEVICE AI'), findsOneWidget);
-      expect(find.text('RECOMMENDED'), findsOneWidget);
-      expect(find.text('START USING EREBRUS AI'), findsOneWidget);
-      expect(find.text('CONTINUE WITHOUT LOCAL AI'), findsNothing);
+      expect(find.text('04 / MODEL SETUP'), findsOneWidget);
+      expect(find.text('Nearby models'), findsOneWidget);
+      expect(find.text('Run on this device'), findsOneWidget);
+      expect(find.text('Connect a cloud provider'), findsOneWidget);
+      expect(find.text('Connect manually'), findsOneWidget);
+      expect(find.text('Skip for now'), findsOneWidget);
     });
 
     testWidgets('models tabs, settings, and sign-in page', (tester) async {
@@ -363,7 +370,7 @@ void main() {
 
       await tester.tap(find.text('SKIP'));
       await tester.pumpAndSettle();
-      expect(find.text('04 / INSTALL YOUR ON-DEVICE AI'), findsOneWidget);
+      expect(find.text('04 / MODEL SETUP'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       await tester.pumpWidget(const SizedBox.shrink());
@@ -463,7 +470,10 @@ void main() {
 
       await tester.tap(find.text('SKIP'));
       await tester.pumpAndSettle();
-      expect(find.text('04 / INSTALL YOUR ON-DEVICE AI'), findsOneWidget);
+      expect(find.text('04 / MODEL SETUP'), findsOneWidget);
+      final skip = find.text('Skip for now');
+      await tester.scrollUntilVisible(skip, 120);
+      expect(skip.hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });

@@ -127,6 +127,9 @@ class LocalServerService extends ChangeNotifier {
 
   HttpServer? _server;
   BonsoirBroadcast? _broadcast;
+  Set<String> _advertisedModelIds = const {};
+  Timer? _advertisementTimer;
+  Future<void>? _advertisementRefresh;
   String? _apiKey;
   String? _lanAccessToken;
   String? _baseUrl;
@@ -198,7 +201,9 @@ class LocalServerService extends ChangeNotifier {
       )) {
         for (final addr in iface.addresses) {
           if (addr.isLoopback) continue;
-          out.add(LocalServerInterface(name: iface.name, address: addr.address));
+          out.add(
+            LocalServerInterface(name: iface.name, address: addr.address),
+          );
         }
       }
     } catch (e) {
@@ -272,7 +277,12 @@ class LocalServerService extends ChangeNotifier {
       _boundAddress = bind;
       _baseUrl = Uri(scheme: 'http', host: bind.address, port: port).toString();
       // Advertise only when another device could connect.
-      if (!bind.isLoopback) await _startBroadcast(port);
+      if (!bind.isLoopback) {
+        await _startBroadcast(port);
+        ModelDownloadService.instance.addListener(_sharedModelsChanged);
+        ModelPackageService.instance.addListener(_sharedModelsChanged);
+        ImportedModelService.instance.addListener(_sharedModelsChanged);
+      }
       notifyListeners();
       debugPrint('[Server] listening on $baseUrl');
     } catch (e) {
@@ -287,8 +297,15 @@ class LocalServerService extends ChangeNotifier {
 
   /// Stops the server and mDNS broadcast.
   Future<void> stop() async {
+    ModelDownloadService.instance.removeListener(_sharedModelsChanged);
+    ModelPackageService.instance.removeListener(_sharedModelsChanged);
+    ImportedModelService.instance.removeListener(_sharedModelsChanged);
+    _advertisementTimer?.cancel();
+    _advertisementTimer = null;
+    await _advertisementRefresh;
     await _broadcast?.stop();
     _broadcast = null;
+    _advertisedModelIds = const {};
     await _server?.close();
     _server = null;
     _baseUrl = null;
@@ -608,9 +625,43 @@ class LocalServerService extends ChangeNotifier {
     return '';
   }
 
+  void _sharedModelsChanged() {
+    if (_advertisementTimer?.isActive == true ||
+        setEquals(_advertisedModelIds, _servableModelIds)) {
+      return;
+    }
+    _advertisementTimer = Timer(const Duration(milliseconds: 250), () {
+      _advertisementRefresh = (_advertisementRefresh ?? Future<void>.value())
+          .then((_) => _refreshAdvertisement());
+    });
+  }
+
+  Future<void> _refreshAdvertisement() async {
+    if (!reachableFromNetwork ||
+        setEquals(_advertisedModelIds, _servableModelIds)) {
+      return;
+    }
+    try {
+      await _broadcast?.stop();
+      _broadcast = null;
+      await _startBroadcast(_port);
+    } on Object catch (error) {
+      debugPrint('[mDNS] could not refresh shared models: $error');
+    }
+  }
+
   Future<void> _startBroadcast(int port) async {
     try {
       final identity = _identity ?? await loadMdnsNodeIdentity();
+      final modelIds = _servableModelIds;
+      _advertisedModelIds = modelIds;
+      final catalog = {
+        for (final entry in CatalogService.entries) entry.id: entry.name,
+      };
+      final hints = encodeMdnsModelHints({
+        for (final id in modelIds)
+          id: ImportedModelService.instance.byId(id)?.name ?? catalog[id] ?? id,
+      });
       final service = BonsoirService(
         name: identity.displayName,
         type: kErebrusAiMdnsType,
@@ -619,7 +670,8 @@ class LocalServerService extends ChangeNotifier {
           kMdnsNodeIdAttribute: identity.id,
           kMdnsProtocolAttribute: kMdnsProtocolVersion,
           kMdnsAccessTokenAttribute: ?_lanAccessToken,
-          'models': '${_servableModelIds.length}',
+          'models': '${modelIds.length}',
+          ...hints,
         },
       );
       _broadcast = BonsoirBroadcast(service: service);

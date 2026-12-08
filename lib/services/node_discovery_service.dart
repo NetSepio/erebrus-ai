@@ -9,10 +9,16 @@ import 'local_server_service.dart';
 import 'mdns_config.dart';
 import 'path/path_selecting_client.dart';
 import 'path/path_services.dart';
+import 'path/quantum_path.dart';
 
 /// Discovers Erebrus AI nodes advertising `_erebrusai._tcp` on the LAN.
 class NodeDiscoveryService extends ChangeNotifier {
   NodeDiscoveryService._();
+
+  @visibleForTesting
+  NodeDiscoveryService.testing(List<DiscoveredNode> nodes) {
+    _nodes.addAll(nodes);
+  }
   static final NodeDiscoveryService _instance = NodeDiscoveryService._();
   static NodeDiscoveryService get instance => _instance;
 
@@ -142,6 +148,10 @@ class NodeDiscoveryService extends ChangeNotifier {
       host: host,
       port: service.port,
       accessToken: service.attributes[kMdnsAccessTokenAttribute]?.trim() ?? '',
+      advertisedModels: [
+        for (final model in decodeMdnsModelHints(service.attributes).entries)
+          DiscoveredNodeModel(id: model.key, name: model.value),
+      ],
       isLoadingModels: true,
     );
     _nodes.removeWhere((candidate) => candidate.id == node.id);
@@ -156,6 +166,7 @@ class NodeDiscoveryService extends ChangeNotifier {
   Future<void> _loadModels(DiscoveredNode node) async {
     var models = const <DiscoveredNodeModel>[];
     String? failure;
+    var needsPairing = false;
     final client = PathSelectingClient(
       context: PathServices.context,
       connectionTimeout: const Duration(seconds: 4),
@@ -194,7 +205,9 @@ class NodeDiscoveryService extends ChangeNotifier {
         failure = 'Model list returned HTTP ${response.statusCode}';
       }
     } on PathBlockedException catch (blocked) {
+      needsPairing = blocked.reason == PathReason.notPaired;
       failure = blocked.message;
+      debugPrint('[Discovery] model list blocked: ${blocked.message}');
     } catch (error) {
       debugPrint('[Discovery] model listing failed for ${node.url}: $error');
       failure = 'Node found, but its model list is unreachable';
@@ -202,12 +215,13 @@ class NodeDiscoveryService extends ChangeNotifier {
       client.close();
     }
 
-    final index = _nodes.indexWhere((item) => item.id == node.id);
+    final index = _nodes.indexOf(node);
     if (index < 0) return;
     _nodes[index] = node.copyWith(
       models: models,
       isLoadingModels: false,
       error: failure,
+      needsPairing: needsPairing,
     );
     notifyListeners();
   }
@@ -259,8 +273,10 @@ class DiscoveredNode {
     required this.port,
     this.accessToken = '',
     this.models = const [],
+    this.advertisedModels = const [],
     this.isLoadingModels = false,
     this.error,
+    this.needsPairing = false,
   });
 
   final String id;
@@ -269,8 +285,10 @@ class DiscoveredNode {
   final int port;
   final String accessToken;
   final List<DiscoveredNodeModel> models;
+  final List<DiscoveredNodeModel> advertisedModels;
   final bool isLoadingModels;
   final String? error;
+  final bool needsPairing;
 
   String get url => Uri(scheme: 'http', host: host, port: port).toString();
 
@@ -302,6 +320,7 @@ class DiscoveredNode {
     List<DiscoveredNodeModel>? models,
     bool? isLoadingModels,
     String? error,
+    bool? needsPairing,
   }) => DiscoveredNode(
     id: id,
     name: name,
@@ -309,8 +328,10 @@ class DiscoveredNode {
     port: port,
     accessToken: accessToken,
     models: models ?? this.models,
+    advertisedModels: advertisedModels,
     isLoadingModels: isLoadingModels ?? this.isLoadingModels,
     error: error,
+    needsPairing: needsPairing ?? this.needsPairing,
   );
 
   @override

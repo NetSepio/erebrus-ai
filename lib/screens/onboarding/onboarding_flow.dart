@@ -1,15 +1,19 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../data/catalog_service.dart';
 import '../../data/model_catalog.dart';
-import '../../navigation/shell_tab.dart';
+import '../../data/model_connection.dart';
+import '../../services/connection_service.dart';
 import '../../services/device_info_service.dart';
 import '../../services/backend_probe_service.dart';
 import '../../services/inference_planner.dart';
 import '../../services/inference_readiness_service.dart';
 import '../../services/model_download_service.dart';
 import '../../services/model_package_service.dart';
+import '../../services/node_discovery_service.dart';
 import '../../services/storage_service.dart';
 import '../../state/app_state.dart';
 import '../../theme/app_colors.dart';
@@ -18,11 +22,14 @@ import '../../widgets/ere_controls.dart';
 import '../../widgets/onboarding_art.dart';
 import '../../widgets/reduced_safety_dialog.dart';
 import '../../widgets/spark_logo.dart';
+import '../settings/connections_settings.dart';
 
-/// Cross-platform onboarding: three skippable story pages followed by a
-/// required default-model download and readiness check.
+/// Cross-platform onboarding with an optional model source.
 class OnboardingFlow extends StatefulWidget {
-  const OnboardingFlow({super.key});
+  const OnboardingFlow({super.key, this.discovery, this.connections});
+
+  final NodeDiscoveryService? discovery;
+  final ConnectionService? connections;
 
   @override
   State<OnboardingFlow> createState() => _OnboardingFlowState();
@@ -92,7 +99,12 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
 
   @override
   Widget build(BuildContext context) {
-    if (_pickingModel) return const FirstModelPage();
+    if (_pickingModel) {
+      return _ModelSetupPage(
+        discovery: widget.discovery ?? NodeDiscoveryService.instance,
+        connections: widget.connections ?? ConnectionService.instance,
+      );
+    }
 
     return Scaffold(
       body: Container(
@@ -281,7 +293,271 @@ class _StoryPage extends StatelessWidget {
   }
 }
 
-// ─── 04 / Pick your first model ──────────────────────────────────────────────
+class _ModelSetupPage extends StatefulWidget {
+  const _ModelSetupPage({required this.discovery, required this.connections});
+
+  final NodeDiscoveryService discovery;
+  final ConnectionService connections;
+
+  @override
+  State<_ModelSetupPage> createState() => _ModelSetupPageState();
+}
+
+class _ModelSetupPageState extends State<_ModelSetupPage> {
+  bool _rescanning = false;
+  bool _pairing = false;
+  String? _pairingError;
+
+  Future<void> _useNearbyModel(
+    DiscoveredNode node,
+    DiscoveredNodeModel model,
+  ) async {
+    if (_pairing) return;
+    final app = AppScope.of(context);
+    if (!node.needsPairing) {
+      app.selectNetworkModel(node, model);
+      app.completeOnboarding();
+      return;
+    }
+
+    setState(() {
+      _pairing = true;
+      _pairingError = null;
+    });
+    try {
+      final connection = await widget.connections.pairDiscoveredModel(
+        node,
+        model,
+      );
+      if (!mounted) return;
+      await app.selectConnectionModel(
+        connection,
+        model.id,
+        modelName: model.name,
+      );
+      if (mounted) app.completeOnboarding();
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _pairingError = error is ConnectionException
+            ? error.message
+            : 'Could not pair with ${node.name}. Rescan or connect manually.';
+      });
+    } finally {
+      if (mounted) setState(() => _pairing = false);
+    }
+  }
+
+  List<DiscoveredNodeModel> _modelChoices(DiscoveredNode node) =>
+      node.models.isNotEmpty
+      ? node.models
+      : node.needsPairing && node.accessToken.isNotEmpty
+      ? node.advertisedModels
+      : const [];
+
+  Future<void> _rescan() async {
+    setState(() => _rescanning = true);
+    try {
+      await widget.discovery.stop();
+      await widget.discovery.start();
+    } finally {
+      if (mounted) setState(() => _rescanning = false);
+    }
+  }
+
+  Future<void> _openConnections(
+    ConnectionProvider provider, {
+    DiscoveredNode? node,
+  }) async {
+    final selected = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (context) => Scaffold(
+          backgroundColor: AppColors.bg,
+          body: SafeArea(
+            child: ConnectionsSettingsPage(
+              padding: const EdgeInsets.all(20),
+              initialProvider: provider,
+              initialNode: node,
+              onExit: () => Navigator.of(context).pop(),
+              onUse: () => Navigator.of(context).pop(true),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (selected == true && mounted) {
+      AppScope.of(context).completeOnboarding();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AppScope.of(context);
+    final discovery = widget.discovery;
+    return Scaffold(
+      backgroundColor: AppColors.bg,
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(24, 22, 24, 24),
+              children: [
+                Text(
+                  '04 / MODEL SETUP',
+                  style: AppText.mono(
+                    12,
+                    weight: FontWeight.w600,
+                    color: AppColors.accent,
+                    lsEm: 0.18,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  'How do you want to use AI?',
+                  style: AppText.grotesk(26, weight: FontWeight.w600),
+                ),
+                const SizedBox(height: 24),
+                AnimatedBuilder(
+                  animation: discovery,
+                  builder: (context, _) {
+                    final nodes = discovery.nodes;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              'Nearby models',
+                              style: AppText.grotesk(
+                                16,
+                                weight: FontWeight.w600,
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: _rescanning || _pairing
+                                  ? null
+                                  : _rescan,
+                              child: const Text('Rescan'),
+                            ),
+                          ],
+                        ),
+                        if (nodes.isEmpty)
+                          Text(
+                            discovery.lastError ??
+                                (_rescanning
+                                    ? 'Looking for nearby models…'
+                                    : 'No models found. Turn on Local Node on your computer and connect both devices to the same Wi-Fi.'),
+                            style: AppText.grotesk(
+                              13.5,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                        if (nodes.any(
+                          (node) =>
+                              node.needsPairing &&
+                              _modelChoices(node).isNotEmpty,
+                        ))
+                          const Text(
+                            'Choosing a model pairs with its computer.',
+                          ),
+                        if (_pairing) const LinearProgressIndicator(),
+                        if (_pairingError case final error?)
+                          Text(
+                            error,
+                            style: const TextStyle(color: AppColors.danger),
+                          ),
+                        for (final node in nodes) ...[
+                          if (_modelChoices(node).isEmpty)
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(node.name),
+                              subtitle: Text(
+                                node.needsPairing
+                                    ? 'Pair to see the models on this device.'
+                                    : node.error ??
+                                          (node.isLoadingModels
+                                              ? 'Loading models…'
+                                              : 'This device has no shared models.'),
+                              ),
+                              trailing: node.needsPairing && !_pairing
+                                  ? TextButton(
+                                      onPressed: () => _openConnections(
+                                        ConnectionProvider.erebrus,
+                                        node: node,
+                                      ),
+                                      child: const Text('Pair'),
+                                    )
+                                  : null,
+                            ),
+                          for (final model in _modelChoices(node))
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(model.name),
+                              subtitle: Text(node.name),
+                              onTap: _pairing
+                                  ? null
+                                  : () => _useNearbyModel(node, model),
+                              trailing: AccentChip(
+                                'Use',
+                                icon: Symbols.chat,
+                                onTap: _pairing
+                                    ? null
+                                    : () => _useNearbyModel(node, model),
+                              ),
+                            ),
+                        ],
+                      ],
+                    );
+                  },
+                ),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    onPressed: _pairing
+                        ? null
+                        : () => _openConnections(ConnectionProvider.erebrus),
+                    child: const Text('Connect manually'),
+                  ),
+                ),
+                const Divider(),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Symbols.download),
+                  title: const Text('Run on this device'),
+                  subtitle: const Text('Download a model to use offline.'),
+                  trailing: const Icon(Symbols.chevron_right),
+                  onTap: _pairing
+                      ? null
+                      : () => Navigator.of(context).push<void>(
+                          MaterialPageRoute(
+                            builder: (_) => const FirstModelPage(),
+                          ),
+                        ),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Symbols.cloud),
+                  title: const Text('Connect a cloud provider'),
+                  trailing: const Icon(Symbols.chevron_right),
+                  onTap: _pairing
+                      ? null
+                      : () => _openConnections(ConnectionProvider.openAi),
+                ),
+                const SizedBox(height: 12),
+                TextButton(
+                  onPressed: _pairing ? null : app.completeOnboarding,
+                  child: const Text('Skip for now'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 class FirstModelPage extends StatefulWidget {
   const FirstModelPage({super.key});
@@ -489,7 +765,8 @@ class _FirstModelPageState extends State<FirstModelPage> {
       name: selected.name,
       quant: selected.quant,
     );
-    app.onboardingTargetTab = ShellTab.chat;
+    if (!mounted) return;
+    Navigator.of(context).pop();
     app.completeOnboarding();
   }
 
@@ -567,8 +844,13 @@ class _FirstModelPageState extends State<FirstModelPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      IconButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        tooltip: 'Back to model setup',
+                        icon: const Icon(Symbols.arrow_back),
+                      ),
                       Text(
-                        '04 / INSTALL YOUR ON-DEVICE AI',
+                        'ON-DEVICE MODEL',
                         style: AppText.mono(
                           12,
                           weight: FontWeight.w600,
@@ -578,7 +860,7 @@ class _FirstModelPageState extends State<FirstModelPage> {
                       ),
                       const SizedBox(height: 12),
                       Text(
-                        'Install a private default model',
+                        'Choose an on-device model',
                         style: AppText.grotesk(
                           26,
                           weight: FontWeight.w600,
@@ -736,7 +1018,7 @@ class _FirstModelPageState extends State<FirstModelPage> {
                       Text(
                         ready
                             ? 'This verified package becomes your default local model.'
-                            : 'Download one verified package to finish setup.',
+                            : 'Download a model to chat on this device.',
                         textAlign: TextAlign.center,
                         style: AppText.grotesk(11, color: AppColors.textFaint),
                       ),

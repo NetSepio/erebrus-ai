@@ -146,8 +146,7 @@ class _ErebrusAppState extends State<ErebrusApp> with WidgetsBindingObserver {
   }
 }
 
-/// Every platform completes onboarding and configures a default local model
-/// before entering the shell.
+/// Opens the workspace after first-run setup is complete.
 class _RootGate extends StatelessWidget {
   const _RootGate();
 
@@ -157,9 +156,9 @@ class _RootGate extends StatelessWidget {
     if (!app.localSettingsLoaded) {
       return const ColoredBox(color: AppColors.bg);
     }
-    if (!app.onboarded || !app.hasConfiguredDefaultModel) {
+    if (!app.onboarded) {
       return const OnboardingFlow();
     }
-    return Shell(initialTab: app.onboardingTargetTab);
+    return const Shell();
   }
 }

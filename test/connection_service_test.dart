@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:erebrus_ai/data/model_connection.dart';
 import 'package:erebrus_ai/services/connection_service.dart';
 import 'package:erebrus_ai/services/network_inference_service.dart';
+import 'package:erebrus_ai/services/node_discovery_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -90,6 +91,31 @@ void main() {
     expect(captured.headers['authorization'], 'Bearer sk-test');
     expect(models.map((model) => model.id), ['gpt-a', 'gpt-b']);
     expect(models.first.state, RemoteModelState.available);
+  });
+
+  test('an outdated advertisement does not save a paired connection', () async {
+    final service = ConnectionService(
+      client: MockClient((request) async => http.Response('{"data":[]}', 200)),
+    );
+    addTearDown(service.dispose);
+    const model = DiscoveredNodeModel(
+      id: 'removed-model',
+      name: 'Removed model',
+    );
+    const node = DiscoveredNode(
+      id: 'mac',
+      name: 'Mac',
+      host: '192.168.1.20',
+      port: 11434,
+      accessToken: 'ere_lan_test',
+      advertisedModels: [model],
+    );
+
+    await expectLater(
+      service.pairDiscoveredModel(node, model),
+      throwsA(isA<ConnectionException>()),
+    );
+    expect(service.pairedHostKeys, isEmpty);
   });
 
   test('uses Anthropic key headers for model listing', () async {

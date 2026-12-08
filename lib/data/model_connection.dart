@@ -112,6 +112,7 @@ class ModelConnection {
     required this.baseUrl,
     this.maxTokensLimit,
     this.modelIds = const [],
+    this.pairedNodeId,
     this.enabled = true,
     required this.createdAt,
   });
@@ -126,6 +127,7 @@ class ModelConnection {
   final String baseUrl;
   final int? maxTokensLimit;
   final List<String> modelIds;
+  final String? pairedNodeId;
   final bool enabled;
   final DateTime createdAt;
 
@@ -160,6 +162,7 @@ class ModelConnection {
         modelIds: (json['model_ids'] as List? ?? const [])
             .map((value) => value.toString())
             .toList(),
+        pairedNodeId: json['paired_node_id'] as String?,
         enabled: json['enabled'] as bool? ?? true,
         createdAt:
             DateTime.tryParse(json['created_at'] as String? ?? '') ??
@@ -173,6 +176,7 @@ class ModelConnection {
     'base_url': baseUrl,
     if (maxTokensLimit != null) 'max_tokens_limit': maxTokensLimit,
     'model_ids': modelIds,
+    if (pairedNodeId != null) 'paired_node_id': pairedNodeId,
     'enabled': enabled,
     'created_at': createdAt.toIso8601String(),
   };
@@ -183,6 +187,7 @@ class ModelConnection {
     String? baseUrl,
     int? Function()? maxTokensLimit,
     List<String>? modelIds,
+    String? Function()? pairedNodeId,
     bool? enabled,
   }) => ModelConnection(
     id: id,
@@ -193,6 +198,7 @@ class ModelConnection {
         ? this.maxTokensLimit
         : maxTokensLimit(),
     modelIds: modelIds ?? this.modelIds,
+    pairedNodeId: pairedNodeId == null ? this.pairedNodeId : pairedNodeId(),
     enabled: enabled ?? this.enabled,
     createdAt: createdAt,
   );
