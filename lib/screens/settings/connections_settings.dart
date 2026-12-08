@@ -40,10 +40,16 @@ class ConnectionsSettingsPage extends StatefulWidget {
     super.key,
     required this.padding,
     this.onExit,
+    this.initialProvider,
+    this.initialNode,
+    this.onUse,
   });
 
   final EdgeInsets padding;
   final VoidCallback? onExit;
+  final ConnectionProvider? initialProvider;
+  final DiscoveredNode? initialNode;
+  final VoidCallback? onUse;
 
   @override
   State<ConnectionsSettingsPage> createState() =>
@@ -54,6 +60,20 @@ class _ConnectionsSettingsPageState extends State<ConnectionsSettingsPage> {
   bool _editing = false;
   ModelConnection? _target;
   _ConnectionDraft? _prefill;
+
+  @override
+  void initState() {
+    super.initState();
+    final node = widget.initialNode;
+    final provider = widget.initialProvider;
+    if (node != null) {
+      _editing = true;
+      _prefill = _ConnectionDraft.fromDiscoveredNode(node);
+    } else if (provider != null) {
+      _editing = true;
+      _prefill = _ConnectionDraft(provider: provider);
+    }
+  }
 
   void _openEditor({ModelConnection? connection, _ConnectionDraft? prefill}) =>
       setState(() {
@@ -141,6 +161,7 @@ class _ConnectionsSettingsPageState extends State<ConnectionsSettingsPage> {
               ConnectionModelsCard(
                 connection: connection,
                 onEdit: () => _openEditor(connection: connection),
+                onUse: widget.onUse,
               ),
               const SizedBox(height: 14),
             ],
@@ -160,13 +181,7 @@ class _ConnectionsSettingsPageState extends State<ConnectionsSettingsPage> {
                         'Add',
                         icon: Symbols.add_link,
                         onTap: () => _openEditor(
-                          prefill: _ConnectionDraft(
-                            provider: ConnectionProvider.erebrus,
-                            name: node.name,
-                            baseUrl: 'http://${node.host}:${node.port}/v1',
-                            apiKey: node.accessToken,
-                            modelIds: node.models.map((m) => m.id).toList(),
-                          ),
+                          prefill: _ConnectionDraft.fromDiscoveredNode(node),
                         ),
                       ),
                     ),
@@ -682,6 +697,15 @@ class _ConnectionDraft {
     this.apiKey,
     this.modelIds = const [],
   });
+
+  factory _ConnectionDraft.fromDiscoveredNode(DiscoveredNode node) =>
+      _ConnectionDraft(
+        provider: ConnectionProvider.erebrus,
+        name: node.name,
+        baseUrl: '${node.url}/v1',
+        apiKey: node.accessToken,
+        modelIds: node.models.map((model) => model.id).toList(),
+      );
 
   final ConnectionProvider provider;
   final String? name;

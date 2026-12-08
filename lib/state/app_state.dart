@@ -10,7 +10,6 @@ import '../services/imported_model_service.dart';
 import '../services/inference_service.dart';
 import '../services/model_package_service.dart';
 import '../services/storage_service.dart';
-import '../navigation/shell_tab.dart';
 import '../auth/user_org_invite.dart';
 import '../auth/user_profile.dart';
 import '../auth/gateway_auth_client.dart';
@@ -50,7 +49,6 @@ class AppState extends ChangeNotifier {
   bool signedIn = false;
   bool localSettingsLoaded = false;
   bool onboarded = false;
-  ShellTab onboardingTargetTab = ShellTab.chat;
 
   bool serving = LocalServerService.instance.isRunning;
 
@@ -140,11 +138,6 @@ class AppState extends ChangeNotifier {
       (selectedModelId.isNotEmpty &&
           (ModelDownloadService.instance.isDownloaded(selectedModelId) ||
               ImportedModelService.instance.contains(selectedModelId)));
-
-  /// Onboarding is not complete until a default local package was selected
-  /// after its download/readiness check succeeded.
-  bool get hasConfiguredDefaultModel =>
-      defaultModelId.isNotEmpty && defaultModelVariantId.isNotEmpty;
 
   String? get walletAddress =>
       auth.walletAddress.isNotEmpty ? auth.walletAddress : null;

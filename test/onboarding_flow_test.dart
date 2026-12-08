@@ -1,10 +1,12 @@
 import 'dart:io';
 
+import 'package:erebrus_ai/app.dart';
 import 'package:erebrus_ai/auth/wallet_auth_controller.dart';
 import 'package:erebrus_ai/data/catalog_service.dart';
 import 'package:erebrus_ai/data/model_catalog.dart';
 import 'package:erebrus_ai/org/org_state.dart';
 import 'package:erebrus_ai/screens/onboarding/onboarding_flow.dart';
+import 'package:erebrus_ai/services/node_discovery_service.dart';
 import 'package:erebrus_ai/state/app_state.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -101,7 +103,120 @@ void main() {
     await tester.pumpAndSettle();
 
     // Should now be on the model setup slide
-    expect(find.text('04 / INSTALL YOUR ON-DEVICE AI'), findsOneWidget);
-    expect(find.text('Install a private default model'), findsOneWidget);
+    expect(find.text('04 / MODEL SETUP'), findsOneWidget);
+    expect(find.text('How do you want to use AI?'), findsOneWidget);
+
+    await tester.tap(find.text('Run on this device'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Choose an on-device model'), findsOneWidget);
+    expect(appState.onboarded, isFalse);
+  });
+
+  testWidgets('one tap selects an advertised model and completes setup', (
+    tester,
+  ) async {
+    const model = DiscoveredNodeModel(id: 'smollm', name: 'SmolLM2');
+    final discovery = NodeDiscoveryService.testing([
+      const DiscoveredNode(
+        id: 'mac',
+        name: 'My Mac',
+        host: '192.168.1.20',
+        port: 11434,
+        models: [model],
+      ),
+    ]);
+    final auth = WalletAuthController();
+    final orgState = OrgState(auth: auth);
+    final app = AppState(auth: auth, orgState: orgState);
+    addTearDown(discovery.dispose);
+    addTearDown(app.dispose);
+
+    await tester.pumpWidget(
+      AppScope(
+        state: app,
+        child: MaterialApp(home: OnboardingFlow(discovery: discovery)),
+      ),
+    );
+    await tester.tap(find.text('SKIP'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('My Mac'), findsOneWidget);
+    expect(find.text('SmolLM2'), findsOneWidget);
+    await tester.tap(find.text('Use'));
+    await tester.pumpAndSettle();
+
+    expect(app.onboarded, isTrue);
+    expect(app.selectedNetworkNodeId, 'mac');
+    expect(app.selectedModelId, 'smollm');
+    expect(app.defaultModelId, isEmpty);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getBool('onboarding_complete'), isTrue);
+    expect(prefs.getString('selected_network_node_id'), 'mac');
+  });
+
+  testWidgets('shows an unpaired device and prefills its connection', (
+    tester,
+  ) async {
+    final discovery = NodeDiscoveryService.testing([
+      const DiscoveredNode(
+        id: 'mac',
+        name: 'My Mac',
+        host: '192.168.1.20',
+        port: 11434,
+        needsPairing: true,
+      ),
+    ]);
+    final auth = WalletAuthController();
+    final orgState = OrgState(auth: auth);
+    final app = AppState(auth: auth, orgState: orgState);
+    addTearDown(discovery.dispose);
+    addTearDown(app.dispose);
+
+    await tester.pumpWidget(
+      AppScope(
+        state: app,
+        child: MaterialApp(home: OnboardingFlow(discovery: discovery)),
+      ),
+    );
+    await tester.tap(find.text('SKIP'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('My Mac'), findsOneWidget);
+    expect(find.text('Pair to see the models on this device.'), findsOneWidget);
+    expect(find.textContaining('No models found'), findsNothing);
+    await tester.tap(find.text('Pair'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('http://192.168.1.20:11434/v1'), findsOneWidget);
+    expect(app.onboarded, isFalse);
+  });
+
+  testWidgets('Skip for now opens Chat and survives an app restart', (
+    tester,
+  ) async {
+    final auth = WalletAuthController();
+    final orgState = OrgState(auth: auth);
+    final app = ErebrusApp(auth: auth, orgState: orgState);
+
+    await tester.pumpWidget(app);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('SKIP'));
+    await tester.pumpAndSettle();
+    final skip = find.text('Skip for now');
+    await tester.ensureVisible(skip);
+    await tester.tap(skip);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(OnboardingFlow), findsNothing);
+    expect(find.text('Select model'), findsWidgets);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(app);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(OnboardingFlow), findsNothing);
+    expect(find.text('Select model'), findsWidgets);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 }
