@@ -2,7 +2,44 @@
 
 Notable user-facing changes to Erebrus AI are documented here.
 
-## Unreleased
+## 1.1.4+6 — 2026-12-09
+
+### Post-quantum readiness
+
+- **Every remote model request picks a labelled path first.** Before a
+  prompt leaves the device, the connection is labelled `pq_tunnel`,
+  `tunnel`, `public_tls` or `local_plaintext`, or `blocked`. The decision is
+  made where the connection opens, for every request, reconnect and redirect,
+  never from a model reply or a server flag. HTTPS never falls back to HTTP.
+- **Workspace quantum policy.** The app reads the workspace's
+  `quantum_policy` from the gateway profile and caches it. Under `required`,
+  remote inference goes only through a post-quantum WireGuard tunnel; public
+  HTTPS inference is refused with `PQ_UNAVAILABLE`. `preferred` uses the
+  tunnel when one is up. The cached policy is enforced from the first request
+  after launch.
+- **Plain HTTP only to this device or a paired host.** A private-looking
+  address, a `.local` name or an mDNS advertisement is no longer enough on
+  its own. A hosted provider's API key is never sent to an address that turns
+  out to be this device or a LAN host.
+- **The local server listens on this device only by default.** It used to
+  listen on every interface. Settings → Serve models → **Listen on** picks
+  one network so other devices can connect; until you choose one, other
+  devices cannot reach this one. This is a change for anyone serving models
+  to other devices on 1.1.3.
+
+### Onboarding
+
+- **Model setup is optional.** The fourth onboarding page now offers nearby
+  models found on the network, a model download for this device, or a cloud
+  provider, and **Skip for now** opens the app without a model. The app no
+  longer sends you back to onboarding until a default model is configured.
+- **Use a nearby model in one tap.** Choosing a model shared by another
+  device pairs with that device, checks the model is still shared, saves the
+  connection and selects the model. **Pair** and **Connect manually** open the
+  connection editor already filled in.
+- **Shared models are advertised as they change.** A device serving models
+  updates its mDNS advertisement when models are downloaded, imported or
+  removed, so nearby devices see the current list.
 
 ### iOS sign-in
 
