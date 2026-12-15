@@ -12,8 +12,8 @@ AI node.
 - **Desktop always-on node** — macOS, Windows, and Linux live in the system
   tray while serving models in the background. Closing the window hides it;
   use the tray icon to reopen or quit the app.
-- **Mobile companion** — iOS and Android discover nodes and run small models
-  while open.
+- **Mobile companion** — iOS and Android discover nodes, pair with one by
+  scanning its QR code, and run small models while open.
 - **Private transcription** — record and transcribe on device with system
   speech, Whisper, Parakeet (25 European languages) or Moonshine (English,
   phone-sized). Automatic picks the best engine for the device and language;

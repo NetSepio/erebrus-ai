@@ -2,6 +2,52 @@
 
 Notable user-facing changes to Erebrus AI are documented here.
 
+## 1.1.5+7 — 2026-12-15
+
+### Nearby devices
+
+- **A discovered device can be used from the main app** (#9). Before, a
+  device found on the network showed ONLINE in Models → Network with no
+  models and nothing to tap unless you had paired with it in onboarding.
+  - Its card now says whether it is checking, not paired, unreachable or
+    online, and lists the models it advertises before pairing.
+  - Choosing a model pairs with the device and selects that model, as in
+    onboarding. **Pair** opens the connection editor already filled in, and
+    **Retry** checks an unreachable device again.
+  - The "N nodes on your network" banner on Models → Local opens the
+    Network tab.
+- **Pairing reads the device's models again.** A device was asked for its
+  models once, before it was paired, and kept the refused empty list. Saving,
+  removing or turning off a connection now asks every discovered device
+  again.
+- **One card per device.** A device you paired appears once, as its saved
+  connection, instead of beside a second, empty discovered card.
+- **Pairing saves every model the device shares,** not only the one you
+  chose, so the others can be selected without pairing again.
+- **Errors say what went wrong.** Pairing and loading models used to show
+  "Could not pair… Rescan or connect manually." or a raw
+  `TimeoutException`. They now say whether the device did not answer or
+  refused the connection, and what to check on it.
+
+### QR pairing on phones
+
+- **Scan QR** (#11) in onboarding step 04, in the connection editor, and on
+  an unpaired device's card on Android and iOS. Scanning the code from the
+  host's Settings → Local server → Pair fills in its address and key, and
+  lists its models to choose from. Android asks for camera access the first
+  time.
+
+### Erebrus VPN
+
+- **A device that does not answer behind a VPN gets a clear message** (#10).
+  Erebrus VPN 1.1.0 and earlier send local network traffic through the
+  tunnel, so a phone on the VPN cannot reach a computer on the same Wi-Fi.
+  When a local device does not answer and a VPN is up, Erebrus AI now says
+  so and how to fix it: in Erebrus VPN 1.1.1 or later, turn on
+  Settings → Allow LAN access (on by default) and reconnect. On an older
+  version, add Erebrus AI under Split tunneling → Bypass, or turn the VPN
+  off.
+
 ## 1.1.4+6 — 2026-12-09
 
 ### Post-quantum readiness

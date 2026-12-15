@@ -224,9 +224,60 @@ void main() {
     expect(app.selectedModel, second.name);
     expect(app.selectedNetworkNodeId, connections.connections.single.nodeId);
     expect(connections.pairedHostKeys, {'192.168.1.20:11434'});
+    expect(connections.connections.single.modelIds, [second.id, first.id]);
     expect(requests.first.url.path, '/v1/models');
     expect(requests.first.headers['authorization'], 'Bearer ere_lan_test');
     expect(find.text('Connections'), findsNothing);
+  });
+
+  testWidgets('a failed pairing says why instead of a generic error', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    const model = DiscoveredNodeModel(id: 'small', name: 'SmolLM2');
+    final discovery = NodeDiscoveryService.testing([
+      const DiscoveredNode(
+        id: 'mac',
+        name: 'My Mac',
+        host: '192.168.1.20',
+        port: 11434,
+        accessToken: 'ere_lan_test',
+        needsPairing: true,
+        advertisedModels: [model],
+      ),
+    ]);
+    final connections = ConnectionService(
+      client: MockClient(
+        (request) async => throw http.ClientException('Connection refused'),
+      ),
+    );
+    final auth = WalletAuthController();
+    final orgState = OrgState(auth: auth);
+    final app = AppState(auth: auth, orgState: orgState);
+    addTearDown(discovery.dispose);
+    addTearDown(connections.dispose);
+    addTearDown(app.dispose);
+
+    await tester.pumpWidget(
+      AppScope(
+        state: app,
+        child: MaterialApp(
+          home: OnboardingFlow(discovery: discovery, connections: connections),
+        ),
+      ),
+    );
+    await tester.tap(find.text('SKIP'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(model.name));
+    await tester.pumpAndSettle();
+
+    expect(app.onboarded, isFalse);
+    expect(connections.connections, isEmpty);
+    expect(
+      find.textContaining('192.168.1.20:11434 refused the connection'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Could not pair'), findsNothing);
   });
 
   testWidgets('shows an unpaired device and prefills its connection', (

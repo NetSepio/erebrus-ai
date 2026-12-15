@@ -24,6 +24,7 @@ import '../../services/node_discovery_service.dart';
 import '../../services/storage_service.dart';
 import '../../org/shared_model.dart';
 import '../../state/app_state.dart';
+import '../../state/nearby_models.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_text.dart';
 import '../../widgets/reduced_safety_dialog.dart';
@@ -31,6 +32,7 @@ import '../../widgets/adaptive_row.dart';
 import '../../widgets/ere_controls.dart';
 import '../auth/sign_in.dart';
 import '../settings/connections_settings.dart';
+import '../settings/pair_scanner.dart';
 import '../settings/settings_screen.dart';
 
 class ModelsScreen extends StatefulWidget {
@@ -78,7 +80,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
   }
 
   int get _networkCount =>
-      NodeDiscoveryService.instance.nodes.length +
+      _unsavedNodes().length +
       ConnectionService.instance.enabledConnections.length;
 
   String get _browsingLabel => NodeDiscoveryService.instance.lastError != null
@@ -310,7 +312,11 @@ class _ModelsScreenState extends State<ModelsScreen> {
             child: IndexedStack(
               index: _tab,
               children: [
-                _LocalList(wide: false, query: _query),
+                _LocalList(
+                  wide: false,
+                  query: _query,
+                  onOpenNetwork: () => setState(() => _tab = 1),
+                ),
                 _NetworkList(
                   wide: false,
                   query: _query,
@@ -744,10 +750,17 @@ class _SearchField extends StatelessWidget {
 // ─── LOCAL tab ───────────────────────────────────────────────────────────────
 
 class _LocalList extends StatefulWidget {
-  const _LocalList({required this.wide, required this.query});
+  const _LocalList({
+    required this.wide,
+    required this.query,
+    this.onOpenNetwork,
+  });
 
   final bool wide;
   final String query;
+
+  /// Switches to the NETWORK tab (the mobile summary strip links there).
+  final VoidCallback? onOpenNetwork;
 
   @override
   State<_LocalList> createState() => _LocalListState();
@@ -963,7 +976,7 @@ class _LocalListState extends State<_LocalList> {
                   ],
                 ],
                 if (!widget.wide) ...[
-                  const _NetworkStripCard(),
+                  _NetworkStripCard(onTap: widget.onOpenNetwork),
                   const SizedBox(height: 11),
                   if (!app.signedIn) const _LockedCard(compact: true),
                 ],
@@ -2629,7 +2642,9 @@ class _LocalModelCard extends StatelessWidget {
 
 /// Mobile LOCAL tab: summary strip linking to the NETWORK tab.
 class _NetworkStripCard extends StatelessWidget {
-  const _NetworkStripCard();
+  const _NetworkStripCard({this.onTap});
+
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -2649,7 +2664,7 @@ class _NetworkStripCard extends StatelessWidget {
                   ? 'SCANNING _EREBRUSAI._TCP'
                   : 'DISCOVERY IS NOT RUNNING')
             : '${discovered.map((n) => n.name.toUpperCase()).take(2).join(' · ')} · $modelCount MODELS';
-        return Container(
+        final card = Container(
           padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 14),
           decoration: BoxDecoration(
             color: AppColors.success.withA(0.05),
@@ -2688,10 +2703,25 @@ class _NetworkStripCard extends StatelessWidget {
             ],
           ),
         );
+        if (onTap == null) return card;
+        return Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(16),
+            onTap: onTap,
+            child: card,
+          ),
+        );
       },
     );
   }
 }
+
+/// Discovered nodes that no saved connection already shows. A node the user
+/// paired appears once, as its connection.
+List<DiscoveredNode> _unsavedNodes() => NodeDiscoveryService.instance.nodes
+    .where((node) => ConnectionService.instance.connectionForNode(node) == null)
+    .toList();
 
 // ─── NETWORK tab ─────────────────────────────────────────────────────────────
 
@@ -2716,12 +2746,14 @@ class _NetworkList extends StatelessWidget {
       builder: (context, _) {
         final app = AppScope.of(context);
         final q = query.toLowerCase();
-        final nodes = NodeDiscoveryService.instance.nodes;
+        final nodes = _unsavedNodes();
 
         final filteredNodes = nodes.where((n) {
           if (q.isEmpty) return true;
           return n.name.toLowerCase().contains(q) ||
-              n.models.any((m) => m.name.toLowerCase().contains(q));
+              nearbyModelChoices(
+                n,
+              ).any((m) => m.name.toLowerCase().contains(q));
         }).toList();
 
         final filteredConnections = ConnectionService
@@ -2894,14 +2926,75 @@ class _DiscoveryErrorCard extends StatelessWidget {
   }
 }
 
-class _NodeCard extends StatelessWidget {
+/// A node found over mDNS that no saved connection covers. Its badge says
+/// whether its models can be used; before pairing it offers the models it
+/// advertises, and choosing one pairs with it.
+class _NodeCard extends StatefulWidget {
   const _NodeCard({required this.node, this.onOpenChat});
 
   final DiscoveredNode node;
   final VoidCallback? onOpenChat;
 
   @override
+  State<_NodeCard> createState() => _NodeCardState();
+}
+
+class _NodeCardState extends State<_NodeCard> {
+  bool _pairing = false;
+  String? _pairingError;
+
+  DiscoveredNode get node => widget.node;
+
+  Future<void> _use(DiscoveredNodeModel model) async {
+    if (_pairing) return;
+    final app = AppScope.of(context);
+    setState(() {
+      _pairing = node.needsPairing;
+      _pairingError = null;
+    });
+    try {
+      await useNearbyModel(app, node, model);
+      if (!mounted) return;
+      if (widget.onOpenChat != null) {
+        widget.onOpenChat!();
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Using ${model.name} from ${node.name}')),
+        );
+      }
+    } on Object catch (error) {
+      final message = await nearbyPairingError(error, node);
+      if (mounted) setState(() => _pairingError = message);
+    } finally {
+      if (mounted) setState(() => _pairing = false);
+    }
+  }
+
+  Future<void> _pairManually() async {
+    final selected = await openConnectionEditor(context, node: node);
+    if (selected && mounted) widget.onOpenChat?.call();
+  }
+
+  (String, Color) get _badge {
+    if (node.isLoadingModels) return ('CHECKING', AppColors.warn);
+    if (node.needsPairing) return ('NOT PAIRED', AppColors.warn);
+    if (node.error != null) return ('UNREACHABLE', AppColors.danger);
+    return ('ONLINE', AppColors.success);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final app = AppScope.of(context);
+    final models = nearbyModelChoices(node);
+    final (badge, badgeColor) = _badge;
+    final error = _pairingError ?? (node.needsPairing ? null : node.error);
+    final note = node.needsPairing
+        ? models.isEmpty
+              ? 'Pair to see the models on this device.'
+              : 'Choosing a model pairs with this device.'
+        : !node.isLoadingModels && error == null && models.isEmpty
+        ? 'This device has no shared models.'
+        : null;
     return Container(
       decoration: BoxDecoration(
         color: AppColors.surface,
@@ -2910,6 +3003,7 @@ class _NodeCard extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
@@ -2936,24 +3030,15 @@ class _NodeCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              node.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppText.grotesk(
-                                14.5,
-                                weight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ],
+                      Text(
+                        node.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppText.grotesk(14.5, weight: FontWeight.w600),
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '${node.host}:${node.port} · MDNS · ${node.error ?? (node.isLoadingModels ? 'LOADING MODELS' : 'ONLINE')}',
+                        '${node.host}:${node.port} · MDNS',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: AppText.mono(10.5, color: AppColors.textMuted),
@@ -2962,22 +3047,83 @@ class _NodeCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 10),
-                const StatusBadge('ONLINE'),
+                StatusBadge(badge, color: badgeColor),
               ],
             ),
           ),
-          for (var i = 0; i < node.models.length; i++) ...[
+          if (_pairing) const LinearProgressIndicator(minHeight: 2),
+          if (error != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: Text(
+                error,
+                style: AppText.grotesk(12.5, color: AppColors.danger),
+              ),
+            ),
+          if (note != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: Text(
+                note,
+                style: AppText.grotesk(12.5, color: AppColors.textSecondary),
+              ),
+            ),
+          for (var i = 0; i < models.length; i++) ...[
             if (i > 0)
               const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 16),
                 child: Divider(height: 1, color: AppColors.strokeSoft),
               ),
             _NodeModelRow(
-              node: node,
-              model: node.models[i],
-              onOpenChat: onOpenChat,
+              model: models[i],
+              selected:
+                  app.selectedNetworkNodeId == node.id &&
+                  app.selectedModelId == models[i].id,
+              onUse: _pairing || node.isLoadingModels
+                  ? null
+                  : () => _use(models[i]),
             ),
           ],
+          if (!node.isLoadingModels && (node.needsPairing || error != null))
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+              child: Wrap(
+                spacing: 4,
+                children: [
+                  if (!node.needsPairing)
+                    TextButton(
+                      onPressed: _pairing
+                          ? null
+                          : () => NodeDiscoveryService.instance.refreshModels(
+                              nodeId: node.id,
+                            ),
+                      child: const Text('Retry'),
+                    ),
+                  if (node.needsPairing && models.isEmpty)
+                    TextButton(
+                      onPressed: _pairing ? null : _pairManually,
+                      child: const Text('Pair'),
+                    ),
+                  if (canScanPairingCode && node.needsPairing)
+                    TextButton(
+                      onPressed: _pairing
+                          ? null
+                          : () async {
+                              final pairing = await scanPairingCode(context);
+                              if (pairing == null || !context.mounted) return;
+                              final selected = await openConnectionEditor(
+                                context,
+                                pairing: pairing,
+                              );
+                              if (selected) widget.onOpenChat?.call();
+                            },
+                      child: const Text('Scan QR'),
+                    ),
+                ],
+              ),
+            )
+          else
+            const SizedBox(height: 4),
         ],
       ),
     );
@@ -3144,27 +3290,26 @@ class _OrgModelRow extends StatelessWidget {
 
 class _NodeModelRow extends StatelessWidget {
   const _NodeModelRow({
-    required this.node,
     required this.model,
-    this.onOpenChat,
+    required this.selected,
+    required this.onUse,
   });
 
-  final DiscoveredNode node;
   final DiscoveredNodeModel model;
-  final VoidCallback? onOpenChat;
+  final bool selected;
+
+  /// Null while the card is busy.
+  final VoidCallback? onUse;
 
   @override
   Widget build(BuildContext context) {
-    final app = AppScope.of(context);
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
       child: Row(
         children: [
           LetterTile(
             model.name.isEmpty ? '?' : model.name[0].toUpperCase(),
-            accent:
-                app.selectedNetworkNodeId == node.id &&
-                app.selectedModelId == model.id,
+            accent: selected,
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -3184,24 +3329,7 @@ class _NodeModelRow extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 12),
-          AccentChip(
-            app.selectedNetworkNodeId == node.id &&
-                    app.selectedModelId == model.id
-                ? 'USING'
-                : 'USE',
-            onTap: () {
-              app.selectNetworkModel(node, model);
-              if (onOpenChat != null) {
-                onOpenChat!();
-              } else {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text('Using ${model.name} from ${node.name}'),
-                  ),
-                );
-              }
-            },
-          ),
+          AccentChip(selected ? 'USING' : 'USE', onTap: onUse),
         ],
       ),
     );

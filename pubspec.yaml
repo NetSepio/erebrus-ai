@@ -2,7 +2,7 @@ name: erebrus_ai
 description: "Erebrus AI — local LLM runner. Download models, chat on-device, and serve them to your network."
 publish_to: 'none'
 
-version: 1.1.4+6
+version: 1.1.5+7
 
 environment:
   sdk: ^3.12.2
@@ -36,6 +36,8 @@ dependencies:
   uuid: ^4.5.1
   crypto: ^3.0.7
   qr_flutter: ^4.1.0
+  # Scans a host's pairing QR code on Android and iOS.
+  mobile_scanner: ^7.5.1
   bonsoir: ^7.1.4
   lib_llama_cpp: ^0.7.3
   lib_llama_cpp_platform_interface: ^0.7.3

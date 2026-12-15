@@ -10,6 +10,7 @@ import 'mdns_config.dart';
 import 'path/path_selecting_client.dart';
 import 'path/path_services.dart';
 import 'path/quantum_path.dart';
+import 'reachability.dart';
 
 /// Discovers Erebrus AI nodes advertising `_erebrusai._tcp` on the LAN.
 class NodeDiscoveryService extends ChangeNotifier {
@@ -47,6 +48,33 @@ class NodeDiscoveryService extends ChangeNotifier {
   }
 
   bool get _inTest => Platform.environment.containsKey('FLUTTER_TEST');
+
+  Set<String> _pairedSnapshot = const {};
+
+  /// Reads every node's model list again when the set of paired hosts
+  /// changes. A node first read before it was paired was refused
+  /// (NOT_PAIRED) and would otherwise keep an empty list.
+  void pairedHostsChanged() {
+    final paired = PathServices.pairedHosts();
+    if (setEquals(paired, _pairedSnapshot)) return;
+    _pairedSnapshot = paired;
+    unawaited(refreshModels());
+  }
+
+  /// Reads the model list of [nodeId], or of every node when null.
+  Future<void> refreshModels({String? nodeId}) async {
+    final loads = <Future<void>>[];
+    for (var i = 0; i < _nodes.length; i++) {
+      final node = _nodes[i];
+      if (nodeId != null && node.id != nodeId) continue;
+      final loading = node.copyWith(isLoadingModels: true);
+      _nodes[i] = loading;
+      loads.add(_loadModels(loading));
+    }
+    if (loads.isEmpty) return;
+    notifyListeners();
+    await Future.wait(loads);
+  }
 
   /// Starts continuous mDNS discovery.
   Future<void> start() async {
@@ -210,7 +238,7 @@ class NodeDiscoveryService extends ChangeNotifier {
       debugPrint('[Discovery] model list blocked: ${blocked.message}');
     } catch (error) {
       debugPrint('[Discovery] model listing failed for ${node.url}: $error');
-      failure = 'Node found, but its model list is unreachable';
+      failure = await describeReachError(error, node.modelListUri);
     } finally {
       client.close();
     }
