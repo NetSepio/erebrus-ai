@@ -13,6 +13,7 @@ import 'node_discovery_service.dart';
 import 'path/path_selecting_client.dart';
 import 'path/path_services.dart';
 import 'path/quantum_path.dart';
+import 'reachability.dart';
 
 class ConnectionException implements Exception {
   const ConnectionException(this.message);
@@ -248,6 +249,11 @@ class ConnectionService extends ChangeNotifier {
     return connection;
   }
 
+  /// The enabled connection that points at [node], if the user saved one.
+  ModelConnection? connectionForNode(DiscoveredNode node) => enabledConnections
+      .where((connection) => _sameOrigin(connection.baseUrl, node.url))
+      .firstOrNull;
+
   /// Called only after the user chooses a model on a discovered device.
   Future<ModelConnection> pairDiscoveredModel(
     DiscoveredNode node,
@@ -284,7 +290,13 @@ class ConnectionService extends ChangeNotifier {
       provider: provider,
       name: node.name,
       baseUrl: baseUrl,
-      modelIds: [...?existing?.modelIds, model.id],
+      // Every model the node shares, so each can be chosen later without
+      // pairing again. Ones the user already had keep their order.
+      modelIds: [
+        ...?existing?.modelIds,
+        model.id,
+        for (final entry in models) entry.id,
+      ],
       apiKey: node.accessToken,
       pairedNodeId: node.id,
     );
@@ -463,7 +475,10 @@ class ConnectionService extends ChangeNotifier {
       _models[connection.id] = {for (final model in models) model.id: model};
       _errors.remove(connection.id);
     } on Object catch (error) {
-      _errors[connection.id] = _friendly(error, connection);
+      _errors[connection.id] = await describeReachError(
+        error,
+        connection.apiBase,
+      );
     } finally {
       _refreshing.remove(connection.id);
       notifyListeners();

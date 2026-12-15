@@ -4,12 +4,15 @@ import 'package:material_symbols_icons/symbols.dart';
 import '../../data/model_connection.dart';
 import '../../services/connection_service.dart';
 import '../../services/node_discovery_service.dart';
+import '../../services/pairing_code.dart';
+import '../../services/reachability.dart';
 import '../../state/app_state.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_text.dart';
 import '../../widgets/adaptive_row.dart';
 import '../../widgets/ere_controls.dart';
 import '../../widgets/settings_kit.dart';
+import 'pair_scanner.dart';
 
 IconData connectionProviderIcon(ConnectionProvider provider) =>
     switch (provider) {
@@ -33,6 +36,34 @@ Color remoteStateColor(RemoteModelState state) => switch (state) {
   RemoteModelState.unknown => AppColors.textFaint,
 };
 
+/// Opens the connection editor on its own page, filled in from [node] or set
+/// to [provider]. Completes with true when the user chose a model to use.
+Future<bool> openConnectionEditor(
+  BuildContext context, {
+  ConnectionProvider provider = ConnectionProvider.erebrus,
+  DiscoveredNode? node,
+  ScannedPairing? pairing,
+}) async {
+  final selected = await Navigator.of(context).push<bool>(
+    MaterialPageRoute(
+      builder: (context) => Scaffold(
+        backgroundColor: AppColors.bg,
+        body: SafeArea(
+          child: ConnectionsSettingsPage(
+            padding: const EdgeInsets.all(20),
+            initialProvider: provider,
+            initialNode: node,
+            initialPairing: pairing,
+            onExit: () => Navigator.of(context).pop(),
+            onUse: () => Navigator.of(context).pop(true),
+          ),
+        ),
+      ),
+    ),
+  );
+  return selected == true;
+}
+
 /// Settings → Connections. Switches between the connection list and the
 /// add/edit form in place, with a breadcrumb back to the list.
 class ConnectionsSettingsPage extends StatefulWidget {
@@ -42,6 +73,7 @@ class ConnectionsSettingsPage extends StatefulWidget {
     this.onExit,
     this.initialProvider,
     this.initialNode,
+    this.initialPairing,
     this.onUse,
   });
 
@@ -49,6 +81,7 @@ class ConnectionsSettingsPage extends StatefulWidget {
   final VoidCallback? onExit;
   final ConnectionProvider? initialProvider;
   final DiscoveredNode? initialNode;
+  final ScannedPairing? initialPairing;
   final VoidCallback? onUse;
 
   @override
@@ -66,7 +99,11 @@ class _ConnectionsSettingsPageState extends State<ConnectionsSettingsPage> {
     super.initState();
     final node = widget.initialNode;
     final provider = widget.initialProvider;
-    if (node != null) {
+    final pairing = widget.initialPairing;
+    if (pairing != null) {
+      _editing = true;
+      _prefill = _ConnectionDraft.fromPairing(pairing);
+    } else if (node != null) {
       _editing = true;
       _prefill = _ConnectionDraft.fromDiscoveredNode(node);
     } else if (provider != null) {
@@ -698,6 +735,14 @@ class _ConnectionDraft {
     this.modelIds = const [],
   });
 
+  factory _ConnectionDraft.fromPairing(ScannedPairing pairing) =>
+      _ConnectionDraft(
+        provider: ConnectionProvider.erebrus,
+        name: pairing.hostLabel,
+        baseUrl: pairing.apiBaseUrl,
+        apiKey: pairing.key,
+      );
+
   factory _ConnectionDraft.fromDiscoveredNode(DiscoveredNode node) =>
       _ConnectionDraft(
         provider: ConnectionProvider.erebrus,
@@ -763,7 +808,11 @@ class _ConnectionEditorState extends State<_ConnectionEditor> {
     _apiKey.text = prefill?.apiKey ?? '';
     _maxTokens.text = existing?.maxTokensLimit?.toString() ?? '';
     _selected.addAll(existing?.modelIds ?? prefill?.modelIds ?? const []);
-    if (_selected.isNotEmpty || existing != null) {
+    // A saved connection, a discovered node or a scanned code already has
+    // what listing needs: show its models without another tap.
+    if (_selected.isNotEmpty ||
+        existing != null ||
+        (prefill?.apiKey?.isNotEmpty ?? false)) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _loadModels());
     }
   }
@@ -828,12 +877,14 @@ class _ConnectionEditorState extends State<_ConnectionEditor> {
         }
       });
     } on Object catch (error) {
+      final url = Uri.tryParse(
+        ConnectionService.normalizeBaseUrl(_baseUrl.text),
+      );
+      final message = url == null || url.host.isEmpty
+          ? reachErrorText(error, Uri(host: _baseUrl.text.trim()))
+          : await describeReachError(error, url);
       if (!mounted) return;
-      setState(() {
-        _modelsError = error is ConnectionException
-            ? error.message
-            : 'Could not reach the server: $error';
-      });
+      setState(() => _modelsError = message);
     } finally {
       if (mounted) setState(() => _loadingModels = false);
     }
@@ -915,6 +966,23 @@ class _ConnectionEditorState extends State<_ConnectionEditor> {
     });
   }
 
+  /// Fills the form from a host's pairing QR code and lists its models.
+  Future<void> _scanPairingCode() async {
+    final pairing = await scanPairingCode(context);
+    if (pairing == null || !mounted) return;
+    setState(() {
+      if (_name.text.trim().isEmpty || _name.text == _provider.label) {
+        _name.text = pairing.hostLabel;
+      }
+      _provider = ConnectionProvider.erebrus;
+      _baseUrl.text = pairing.apiBaseUrl;
+      _apiKey.text = pairing.key;
+      _available = null;
+      _modelsError = null;
+    });
+    await _loadModels();
+  }
+
   @override
   Widget build(BuildContext context) {
     final maxTokensSet = _maxTokens.text.trim().isNotEmpty;
@@ -954,6 +1022,20 @@ class _ConnectionEditorState extends State<_ConnectionEditor> {
               title: 'Connection name',
               field: EreTextField(controller: _name, hint: _provider.label),
             ),
+            if (canScanPairingCode && !_editing)
+              SettingsFormRow(
+                title: 'Erebrus AI host',
+                description:
+                    'Scan the code from Settings → Local server → Pair on the host to fill in its address and key.',
+                field: Align(
+                  alignment: Alignment.centerLeft,
+                  child: PillButton(
+                    'Scan QR',
+                    icon: Symbols.qr_code_scanner,
+                    onTap: _scanPairingCode,
+                  ),
+                ),
+              ),
             SettingsFormRow(
               title: 'Base URL',
               description: 'OpenAI-compatible endpoint.',

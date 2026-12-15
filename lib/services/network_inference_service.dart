@@ -8,6 +8,7 @@ import 'node_discovery_service.dart';
 import 'path/path_selecting_client.dart';
 import 'path/path_services.dart';
 import 'path/quantum_path.dart';
+import 'reachability.dart';
 import 'tools/agent_tools.dart';
 import 'tools/web_tools.dart';
 
@@ -431,6 +432,15 @@ class NetworkInferenceService extends ChangeNotifier {
       _onPath?.call(blocked.decision);
       throw NetworkInferenceException(blocked.message, code: blocked.reason);
     } on Object catch (error) {
+      // A full-tunnel VPN swallows requests to the local network: say so
+      // rather than blaming the host.
+      if (reachFailureKind(error) == ReachFailure.noAnswer &&
+          isLocalNetworkHost(target.chatCompletionsUri.host) &&
+          await vpnInterfaceActive()) {
+        throw NetworkInferenceException(
+          reachErrorText(error, target.chatCompletionsUri, behindVpn: true),
+        );
+      }
       final errorStr = error.toString();
       if (errorStr.contains('Connection closed before full header') ||
           errorStr.contains('Connection reset') ||

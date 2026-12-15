@@ -4,6 +4,7 @@ import 'package:erebrus_ai/data/model_connection.dart';
 import 'package:erebrus_ai/services/connection_service.dart';
 import 'package:erebrus_ai/services/network_inference_service.dart';
 import 'package:erebrus_ai/services/node_discovery_service.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -116,6 +117,55 @@ void main() {
       throwsA(isA<ConnectionException>()),
     );
     expect(service.pairedHostKeys, isEmpty);
+  });
+
+  test('pairing saves every model the node shares', () async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final service = ConnectionService(
+      client: MockClient(
+        (request) async => http.Response(
+          jsonEncode({
+            'data': [
+              {'id': 'small'},
+              {'id': 'larger'},
+              {'id': 'coder'},
+            ],
+          }),
+          200,
+        ),
+      ),
+    );
+    addTearDown(service.dispose);
+    const chosen = DiscoveredNodeModel(id: 'larger', name: 'Qwen');
+    const node = DiscoveredNode(
+      id: 'mac',
+      name: 'Mac',
+      host: '192.168.1.20',
+      port: 11434,
+      accessToken: 'ere_lan_test',
+      needsPairing: true,
+      advertisedModels: [chosen],
+    );
+
+    final connection = await service.pairDiscoveredModel(node, chosen);
+
+    // The chosen model first, then the rest as the node lists them (sorted).
+    expect(connection.modelIds, ['larger', 'coder', 'small']);
+    expect(connection.pairedNodeId, 'mac');
+    expect(service.connectionForNode(node)?.id, connection.id);
+    expect(
+      service.connectionForNode(
+        const DiscoveredNode(
+          id: 'other',
+          name: 'Other',
+          host: '192.168.1.21',
+          port: 11434,
+        ),
+      ),
+      isNull,
+    );
+    // Saving starts a model refresh; let it finish before dispose.
+    await pumpEventQueue();
   });
 
   test('uses Anthropic key headers for model listing', () async {

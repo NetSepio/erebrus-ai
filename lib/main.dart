@@ -61,6 +61,11 @@ Future<void> main() async {
     PathServices.vpnChanges.addListener(revalidate);
   }
   await ConnectionService.instance.load();
+  // A node refused as NOT_PAIRED lists its models once it is paired.
+  NodeDiscoveryService.instance.pairedHostsChanged();
+  ConnectionService.instance.addListener(
+    NodeDiscoveryService.instance.pairedHostsChanged,
+  );
   await WebTools.instance.load();
 
   final auth = WalletAuthController();

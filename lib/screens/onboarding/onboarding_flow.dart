@@ -14,8 +14,10 @@ import '../../services/inference_readiness_service.dart';
 import '../../services/model_download_service.dart';
 import '../../services/model_package_service.dart';
 import '../../services/node_discovery_service.dart';
+import '../../services/pairing_code.dart';
 import '../../services/storage_service.dart';
 import '../../state/app_state.dart';
+import '../../state/nearby_models.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_text.dart';
 import '../../widgets/ere_controls.dart';
@@ -23,6 +25,7 @@ import '../../widgets/onboarding_art.dart';
 import '../../widgets/reduced_safety_dialog.dart';
 import '../../widgets/spark_logo.dart';
 import '../settings/connections_settings.dart';
+import '../settings/pair_scanner.dart';
 
 /// Cross-platform onboarding with an optional model source.
 class OnboardingFlow extends StatefulWidget {
@@ -314,46 +317,23 @@ class _ModelSetupPageState extends State<_ModelSetupPage> {
   ) async {
     if (_pairing) return;
     final app = AppScope.of(context);
-    if (!node.needsPairing) {
-      app.selectNetworkModel(node, model);
-      app.completeOnboarding();
-      return;
-    }
-
     setState(() {
       _pairing = true;
       _pairingError = null;
     });
     try {
-      final connection = await widget.connections.pairDiscoveredModel(
-        node,
-        model,
-      );
-      if (!mounted) return;
-      await app.selectConnectionModel(
-        connection,
-        model.id,
-        modelName: model.name,
-      );
+      await useNearbyModel(app, node, model, connections: widget.connections);
       if (mounted) app.completeOnboarding();
     } on Object catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _pairingError = error is ConnectionException
-            ? error.message
-            : 'Could not pair with ${node.name}. Rescan or connect manually.';
-      });
+      final message = await nearbyPairingError(error, node);
+      if (mounted) setState(() => _pairingError = message);
     } finally {
       if (mounted) setState(() => _pairing = false);
     }
   }
 
   List<DiscoveredNodeModel> _modelChoices(DiscoveredNode node) =>
-      node.models.isNotEmpty
-      ? node.models
-      : node.needsPairing && node.accessToken.isNotEmpty
-      ? node.advertisedModels
-      : const [];
+      nearbyModelChoices(node);
 
   Future<void> _rescan() async {
     setState(() => _rescanning = true);
@@ -368,26 +348,21 @@ class _ModelSetupPageState extends State<_ModelSetupPage> {
   Future<void> _openConnections(
     ConnectionProvider provider, {
     DiscoveredNode? node,
+    ScannedPairing? pairing,
   }) async {
-    final selected = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(
-        builder: (context) => Scaffold(
-          backgroundColor: AppColors.bg,
-          body: SafeArea(
-            child: ConnectionsSettingsPage(
-              padding: const EdgeInsets.all(20),
-              initialProvider: provider,
-              initialNode: node,
-              onExit: () => Navigator.of(context).pop(),
-              onUse: () => Navigator.of(context).pop(true),
-            ),
-          ),
-        ),
-      ),
+    final selected = await openConnectionEditor(
+      context,
+      provider: provider,
+      node: node,
+      pairing: pairing,
     );
-    if (selected == true && mounted) {
-      AppScope.of(context).completeOnboarding();
-    }
+    if (selected && mounted) AppScope.of(context).completeOnboarding();
+  }
+
+  Future<void> _scan() async {
+    final pairing = await scanPairingCode(context);
+    if (pairing == null || !mounted) return;
+    await _openConnections(ConnectionProvider.erebrus, pairing: pairing);
   }
 
   @override
@@ -512,14 +487,22 @@ class _ModelSetupPageState extends State<_ModelSetupPage> {
                     );
                   },
                 ),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton(
-                    onPressed: _pairing
-                        ? null
-                        : () => _openConnections(ConnectionProvider.erebrus),
-                    child: const Text('Connect manually'),
-                  ),
+                Wrap(
+                  spacing: 4,
+                  children: [
+                    if (canScanPairingCode)
+                      TextButton.icon(
+                        onPressed: _pairing ? null : _scan,
+                        icon: const Icon(Symbols.qr_code_scanner, size: 18),
+                        label: const Text('Scan QR'),
+                      ),
+                    TextButton(
+                      onPressed: _pairing
+                          ? null
+                          : () => _openConnections(ConnectionProvider.erebrus),
+                      child: const Text('Connect manually'),
+                    ),
+                  ],
                 ),
                 const Divider(),
                 ListTile(
