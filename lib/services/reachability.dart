@@ -63,9 +63,10 @@ String reachErrorText(Object error, Uri url, {bool behindVpn = false}) {
     case ReachFailure.noAnswer:
       if (behindVpn) {
         return 'No answer from $where. A VPN is on and may be sending local '
-            'network traffic through its tunnel. In Erebrus VPN, add Erebrus '
-            'AI under Split tunneling → Bypass and reconnect, or turn the VPN '
-            'off, then try again.';
+            'network traffic through its tunnel. In Erebrus VPN 1.1.1 or '
+            'later, turn on Settings → Allow LAN access and reconnect. On an '
+            'older version, add Erebrus AI under Split tunneling → Bypass, or '
+            'turn the VPN off.';
       }
       return local
           ? 'No answer from $where. Check that both devices are on the same '

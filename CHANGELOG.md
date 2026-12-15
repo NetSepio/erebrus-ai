@@ -2,7 +2,7 @@
 
 Notable user-facing changes to Erebrus AI are documented here.
 
-## Unreleased
+## 1.1.5+7 — 2026-12-15
 
 ### Nearby devices
 
@@ -40,12 +40,13 @@ Notable user-facing changes to Erebrus AI are documented here.
 ### Erebrus VPN
 
 - **A device that does not answer behind a VPN gets a clear message** (#10).
-  Erebrus VPN currently sends local network traffic through its tunnel, so a
-  phone on the VPN cannot reach a computer on the same Wi-Fi. When a local
-  device does not answer and a VPN is up, Erebrus AI now says so and how to
-  get around it: add Erebrus AI under Split tunneling → Bypass in Erebrus
-  VPN, or turn the VPN off. The fix that keeps local traffic out of the
-  tunnel belongs in Erebrus VPN.
+  Erebrus VPN 1.1.0 and earlier send local network traffic through the
+  tunnel, so a phone on the VPN cannot reach a computer on the same Wi-Fi.
+  When a local device does not answer and a VPN is up, Erebrus AI now says
+  so and how to fix it: in Erebrus VPN 1.1.1 or later, turn on
+  Settings → Allow LAN access (on by default) and reconnect. On an older
+  version, add Erebrus AI under Split tunneling → Bypass, or turn the VPN
+  off.
 
 ## 1.1.4+6 — 2026-12-09
 

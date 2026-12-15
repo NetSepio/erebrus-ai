@@ -65,6 +65,7 @@ void main() {
       );
       expect(text, contains('192.168.1.20:11434'));
       expect(text, contains('VPN'));
+      expect(text, contains('Allow LAN access'));
       expect(text, contains('Split tunneling'));
     });
 
