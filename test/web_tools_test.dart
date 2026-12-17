@@ -393,6 +393,19 @@ void main() {
         expect(dialled, hasLength(1));
       });
 
+      test('a username never inherits permission from a clean URL', () async {
+        final asked = <Uri>[];
+        final context = AgentRunContext(confirmFetch: (uri) async {
+          asked.add(uri);
+          return false;
+        });
+        context.allowUrl('http://example.com/doc');
+        final result = await fetch('http://name@example.com/doc', context);
+        expect(result.isError, isTrue);
+        expect(asked.single.userInfo, 'name');
+        expect(dialled, isEmpty);
+      });
+
       test('asks before any other URL, and every time', () async {
         final asked = <Uri>[];
         var answer = false;

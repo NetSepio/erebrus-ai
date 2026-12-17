@@ -258,7 +258,7 @@ class FetchUrlTool extends AgentTool {
 /// when it is not an http(s) URL.
 String? fetchUrlKey(String url) {
   final uri = Uri.tryParse(url.trim());
-  if (uri == null || uri.host.isEmpty) return null;
+  if (uri == null || uri.host.isEmpty || uri.userInfo.isNotEmpty) return null;
   final scheme = uri.scheme.toLowerCase();
   if (scheme != 'https' && scheme != 'http') return null;
   final path = uri.path.replaceFirst(RegExp(r'/+$'), '');
