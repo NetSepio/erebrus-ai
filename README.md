@@ -7,13 +7,19 @@ chat on-device, create custom personas, and expose an OpenAI-compatible API to
 your LAN so phones and other computers can discover your desktop as a private
 AI node.
 
-- **Private by default** — inference runs on your hardware.
+- **Private by default** — inference runs on your hardware, and chats are
+  kept in the app's private storage.
 - **Wallet or social sign-in** — one Erebrus account across the ecosystem.
 - **Desktop always-on node** — macOS, Windows, and Linux live in the system
   tray while serving models in the background. Closing the window hides it;
   use the tray icon to reopen or quit the app.
 - **Mobile companion** — iOS and Android discover nodes, pair with one by
-  scanning its QR code, and run small models while open.
+  scanning its QR code, and run small models while open. A discovered node
+  can chat with the models it has loaded; loading or unloading models on it
+  needs pairing.
+- **Optional web tools that ask first** — when turned on, the model can
+  search and read pages for you, and it asks before opening an address that
+  wasn't in your message or its search results.
 - **Private transcription** — record and transcribe on device with system
   speech, Whisper, Parakeet (25 European languages) or Moonshine (English,
   phone-sized). Automatic picks the best engine for the device and language;

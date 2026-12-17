@@ -2,6 +2,81 @@
 
 Notable user-facing changes to Erebrus AI are documented here.
 
+## 1.1.6+8 — 2026-12-18
+
+### Chat
+
+- **Stop button.** While a reply is being generated, Send becomes Stop.
+  Stopping keeps the partial answer, marks it as stopped rather than failed,
+  and frees an on-device model's working memory. During a long prompt, Stop
+  can take a few seconds to respond.
+- **Network replies can't hang.** A remote model that sends nothing for
+  2 minutes before its first token, or for 60 seconds between tokens, ends
+  the reply with an error instead of locking the chat until restart.
+- **On-device chats remember the conversation.** Local models used to see
+  only the newest message. They now get the earlier turns, trimmed to what
+  fits the model's context, and a desktop serving other devices passes their
+  history through instead of dropping it.
+- **Errors stay out of the conversation.** An error shown in the chat is no
+  longer sent back to the model as one of its earlier answers.
+- **Smoother streaming.** Long replies update once per frame instead of on
+  every token.
+
+### Your data
+
+- **Chats survive a crash.** Chats, personas and the workspace cache are
+  written to a temporary file and then swapped in, so a crash mid-save can't
+  leave a broken file. An answer in progress is saved every few seconds, and
+  one interrupted by a crash loads as finished instead of "generating"
+  forever.
+- **Chats moved to private storage.** On iOS, chats and transcripts were in
+  the folder the Files app shows, and on Android 9 with storage permission
+  in `/sdcard/ErebrusAI`. They now live in the app's private storage, and
+  existing files move there on the first launch. Only models stay in a
+  visible folder.
+- **Phones let go of big models before the system closes the app.** On a
+  memory warning, or when the app goes to the background while it is not
+  serving other devices, the answer in progress is stopped and saved and the
+  on-device model is unloaded.
+
+### Web tools
+
+- **The model asks before opening a page you didn't give it.** `fetch_url`
+  opens pages from your message or this turn's search results without
+  asking. Any other address, and any address with a username in it, shows
+  **Open this page?** with **Allow once**, since anything in the address is
+  sent to that site.
+- **Web tools can't be steered onto your network.** A site name that
+  resolves to a public address when checked and to a local one when
+  connecting (DNS rebinding) no longer reaches your router or other local
+  devices: the request goes to the exact address that was checked. NAT64 and
+  6to4 addresses count as non-public.
+
+### Local server and nearby devices
+
+- **Loading and unloading models needs pairing.** A device that found your
+  computer over mDNS can still chat with the models it has loaded, but
+  loading or unloading a model now needs the key from Settings → Local
+  server → Pair. A refused **Load** offers **Pair**, which opens the
+  connection with **Scan QR**.
+- **Rate limits use the real address.** The local server limits each device
+  by its network address after checking its key, instead of trusting a
+  header the device sets, so one device can no longer lock out the others.
+
+### Model downloads
+
+- **Downloads resume.** A model download that drops picks up where it
+  stopped instead of starting over, and one that stalls for 60 seconds stops
+  instead of waiting forever. The checksum is computed while the file downloads, and
+  progress updates about ten times a second.
+- **Every download is verified.** The older download path that saved a
+  model without checking it is gone; onboarding uses the verified downloader
+  too. Leftover partial downloads are cleaned up at startup.
+
+### Build
+
+- Third-party GitHub Actions are pinned by commit.
+
 ## 1.1.5+7 — 2026-12-15
 
 ### Nearby devices
