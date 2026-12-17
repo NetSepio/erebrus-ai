@@ -51,8 +51,8 @@ class PersonaService extends ChangeNotifier {
     _userPersonas.clear();
     for (final file in files) {
       try {
-        final text = await file.readAsString();
-        final json = jsonDecode(text) as Map<String, dynamic>;
+        final json = await readJsonFileRecovering(file);
+        if (json == null) continue;
         _userPersonas.add(MockPersona.fromJson(json));
       } catch (e) {
         debugPrint('[Persona] corrupt file ${file.path}: $e');
@@ -93,6 +93,6 @@ class PersonaService extends ChangeNotifier {
     if (kIsWeb || _inTest) return;
     final dir = await StorageService.instance.personasDir();
     final file = File(p.join(dir.path, '${persona.effectiveId}.json'));
-    await file.writeAsString(jsonEncode(persona.toJson()));
+    await writeFileAtomically(file, jsonEncode(persona.toJson()));
   }
 }

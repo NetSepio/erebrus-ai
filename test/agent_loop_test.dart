@@ -31,7 +31,12 @@ Map<String, Object?> _delta(Map<String, Object?> delta, {String? finish}) => {
 };
 
 class _FakeSearch extends AgentTool {
+  _FakeSearch({this.onRun});
+
   final calls = <Map<String, Object?>>[];
+
+  /// Runs inside the tool call, e.g. to stop the turn while a tool works.
+  final Future<void> Function()? onRun;
 
   @override
   String get name => 'web_search';
@@ -52,6 +57,7 @@ class _FakeSearch extends AgentTool {
     AgentRunContext context,
   ) async {
     calls.add(arguments);
+    await onRun?.call();
     final source = context.addSource('https://nasa.gov/apollo', 'Apollo');
     return ToolOutcome(
       content: '[${source.index}] Apollo 11 landed on July 20, 1969.',
@@ -311,5 +317,45 @@ void main() {
         ),
       ),
     );
+  });
+  test('a stop during a tool step sends nothing more', () async {
+    var requests = 0;
+    final client = MockClient((request) async {
+      requests++;
+      return http.Response(
+        _sse([
+          _delta({
+            'tool_calls': [
+              {
+                'index': 0,
+                'id': 'call_a',
+                'type': 'function',
+                'function': {
+                  'name': 'web_search',
+                  'arguments': '{"query": "x"}',
+                },
+              },
+            ],
+          }, finish: 'tool_calls'),
+        ]),
+        200,
+      );
+    });
+    final service = NetworkInferenceService(client: client);
+    final search = _FakeSearch(onRun: service.cancel);
+    await expectLater(
+      service
+          .generateWithTools(
+            target: _target,
+            prompt: 'x',
+            tools: [search],
+            context: AgentRunContext(),
+          )
+          .toList(),
+      throwsA(isA<GenerationCancelledException>()),
+    );
+    expect(search.calls, hasLength(1));
+    expect(requests, 1);
+    expect(service.isGenerating, isFalse);
   });
 }

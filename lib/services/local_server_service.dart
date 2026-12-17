@@ -13,6 +13,7 @@ import 'package:uuid/uuid.dart';
 
 import '../data/catalog_service.dart';
 import '../platform/secure_storage.dart';
+import 'inference_contract.dart';
 import 'inference_service.dart';
 import 'imported_model_service.dart';
 import 'mdns_config.dart';
@@ -88,6 +89,161 @@ Future<String> loadOrCreateLocalServerApiKey({
   await fallbackWrite(key);
   return key;
 }
+
+/// Which credential authenticated a local server request.
+enum LocalServerCredential {
+  /// The persistent key shown in the Pair sheet and its QR code.
+  apiKey,
+
+  /// The short-lived token advertised to the whole LAN over mDNS.
+  lanToken,
+}
+
+const _credentialContextKey = 'erebrus.credential';
+
+/// The credential [localServerAuthMiddleware] accepted for [request].
+LocalServerCredential? localServerCredentialOf(Request request) =>
+    request.context[_credentialContextKey] as LocalServerCredential?;
+
+/// Lets through `GET /health`, and any other request whose bearer token is
+/// the persistent [apiKey] or the mDNS [lanAccessToken], recording which.
+Middleware localServerAuthMiddleware({
+  required String Function() apiKey,
+  required String? Function() lanAccessToken,
+}) => (Handler inner) => (Request request) async {
+  if (isPublicLocalServerMetadataRequest(request.method, request.url.path)) {
+    return inner(request);
+  }
+  final auth = request.headers['authorization'] ?? '';
+  final token = auth.startsWith('Bearer ') ? auth.substring(7).trim() : '';
+  final key = apiKey();
+  final lan = lanAccessToken() ?? '';
+  final credential = token.isEmpty
+      ? null
+      : token == key
+      ? LocalServerCredential.apiKey
+      : token == lan
+      ? LocalServerCredential.lanToken
+      : null;
+  if (credential == null) {
+    return Response.unauthorized(
+      json.encode({
+        'error': {'message': 'Invalid API key', 'type': 'authentication_error'},
+      }),
+    );
+  }
+  return inner(request.change(context: {_credentialContextKey: credential}));
+};
+
+/// Allows each client [maxRequests] requests per [window].
+///
+/// A client is the remote address of its connection, which it can't choose,
+/// never a header it sends. Runs after authentication, so only clients that
+/// hold a credential are counted, and clients with no recent request are
+/// forgotten.
+class LocalServerRateLimiter {
+  LocalServerRateLimiter({
+    this.maxRequests = 60,
+    this.window = const Duration(minutes: 1),
+    @visibleForTesting DateTime Function()? now,
+  }) : _now = now ?? DateTime.now;
+
+  final int maxRequests;
+  final Duration window;
+  final DateTime Function() _now;
+  final Map<String, List<int>> _requests = {};
+
+  /// Clients with a request inside the window.
+  @visibleForTesting
+  int get trackedClients => _requests.length;
+
+  /// Counts a request from [client]. False when it is over the limit.
+  bool allow(String client) {
+    final now = _now().millisecondsSinceEpoch;
+    final windowMs = window.inMilliseconds;
+    _requests.removeWhere((_, times) {
+      times.removeWhere((time) => now - time >= windowMs);
+      return times.isEmpty;
+    });
+    final times = _requests.putIfAbsent(client, () => []);
+    if (times.length >= maxRequests) return false;
+    times.add(now);
+    return true;
+  }
+
+  Middleware get middleware => (Handler inner) => (Request request) async {
+    final connection = request.context['shelf.io.connection_info'];
+    final client = connection is HttpConnectionInfo
+        ? connection.remoteAddress.address
+        : 'unknown';
+    if (!allow(client)) {
+      return Response(
+        429,
+        body: json.encode({
+          'error': {
+            'message':
+                'Rate limit exceeded. Maximum $maxRequests requests per minute.',
+            'type': 'rate_limit_error',
+          },
+        }),
+        headers: {
+          'content-type': 'application/json',
+          'retry-after': '${window.inSeconds}',
+        },
+      );
+    }
+    return inner(request);
+  };
+}
+
+/// The conversation in an OpenAI-style `messages` list: the last system
+/// message, the user and assistant turns before the last user message, and
+/// that message as the prompt. Other roles (tool results, developer notes)
+/// are dropped, and only the most recent [maxTurns] turns, at most
+/// [maxChars] characters in all, are kept.
+({String system, List<InferenceMessage> history, String prompt})
+parseLocalServerChat(
+  Object? messages, {
+  int maxTurns = 64,
+  int maxChars = 256 * 1024,
+}) {
+  var system = '';
+  final turns = <InferenceMessage>[];
+  for (final raw in messages is List ? messages : const []) {
+    if (raw is! Map) continue;
+    final role = raw['role'];
+    final content = _messageText(raw['content']);
+    if (role == 'system') {
+      system = content;
+    } else if (role == 'user' || role == 'assistant') {
+      turns.add(InferenceMessage(role: role as String, content: content));
+    }
+  }
+  final last = turns.lastIndexWhere((turn) => turn.role == 'user');
+  if (last < 0) return (system: system, history: const [], prompt: '');
+  final prompt = turns[last].content;
+  var history = turns.sublist(0, last);
+  if (history.length > maxTurns) {
+    history = history.sublist(history.length - maxTurns);
+  }
+  var chars = history.fold<int>(0, (sum, turn) => sum + turn.content.length);
+  while (history.isNotEmpty && chars > maxChars) {
+    chars -= history.first.content.length;
+    history = history.sublist(1);
+  }
+  return (system: system, history: history, prompt: prompt);
+}
+
+/// A message's text: a string, or the text parts of a content array.
+String _messageText(Object? content) => switch (content) {
+  final String text => text,
+  final List parts => [
+    for (final part in parts)
+      if (part is Map && part['type'] == 'text' && part['text'] is String)
+        part['text'] as String,
+  ].join('\n'),
+  _ => '',
+};
 
 /// The address the local server listens on (docs/PQ_PLAN.md A2): loopback,
 /// unless the user chose one of this device's interface addresses and that
@@ -315,11 +471,28 @@ class LocalServerService extends ChangeNotifier {
     notifyListeners();
   }
 
+  final _rateLimiter = LocalServerRateLimiter();
+
+  /// The request pipeline with [apiKey] and [lanAccessToken] in force, for
+  /// tests that send requests without binding a socket.
+  @visibleForTesting
+  Handler debugHandler({required String apiKey, String? lanAccessToken}) {
+    _apiKey = apiKey;
+    _lanAccessToken = lanAccessToken;
+    return _handler;
+  }
+
   Handler get _handler {
     final pipeline = const Pipeline()
         .addMiddleware(_corsMiddleware)
-        .addMiddleware(_rateLimitMiddleware)
-        .addMiddleware(_authMiddleware)
+        .addMiddleware(_payloadLimitMiddleware)
+        .addMiddleware(
+          localServerAuthMiddleware(
+            apiKey: () => _apiKey ?? '',
+            lanAccessToken: () => _lanAccessToken,
+          ),
+        )
+        .addMiddleware(_rateLimiter.middleware)
         .addHandler(_router);
     return pipeline;
   }
@@ -392,6 +565,19 @@ class LocalServerService extends ChangeNotifier {
     Request request, {
     required bool load,
   }) async {
+    // The mDNS token reaches anyone on the network, and loading the largest
+    // model can run this device out of memory. Only a paired client may.
+    if (localServerCredentialOf(request) != LocalServerCredential.apiKey) {
+      return _jsonResponse({
+        'error': {
+          'message':
+              'Loading and unloading models on this device needs its API '
+              'key. On the serving device, open Settings → Local server → '
+              'Pair, and pair with its QR code or key.',
+          'type': 'permission_error',
+        },
+      }, status: 403);
+    }
     late final String body;
     try {
       body = await readBoundedLocalServerBody(request, maxBytes: 16 * 1024);
@@ -453,7 +639,8 @@ class LocalServerService extends ChangeNotifier {
     final payload = json.decode(body) as Map<String, dynamic>? ?? {};
     final modelId = payload['model'] as String? ?? '';
     final stream = payload['stream'] as bool? ?? true;
-    final systemPrompt = _lastMessage(payload, role: 'system');
+    final chat = parseLocalServerChat(payload['messages']);
+    final systemPrompt = chat.system;
     final maxOutputTokens = (payload['max_tokens'] as num?)?.toInt() ?? 768;
     final temperature = (payload['temperature'] as num?)?.toDouble() ?? 0.7;
     final topP = (payload['top_p'] as num?)?.toDouble() ?? 0.9;
@@ -483,11 +670,11 @@ class LocalServerService extends ChangeNotifier {
     if (stream) {
       final id = 'chatcmpl-${const Uuid().v4()}';
       final created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      final prompt = _lastMessage(payload, role: 'user');
       final events = _streamCompletion(
         modelId: modelId,
-        prompt: prompt,
+        prompt: chat.prompt,
         systemPrompt: systemPrompt,
+        history: chat.history,
         maxOutputTokens: maxOutputTokens,
         temperature: temperature,
         topP: topP,
@@ -511,8 +698,9 @@ class LocalServerService extends ChangeNotifier {
       final text = await InferenceService.instance
           .generate(
             modelId: modelId,
-            prompt: _lastMessage(payload, role: 'user'),
+            prompt: chat.prompt,
             systemPrompt: systemPrompt,
+            history: chat.history,
             maxOutputTokens: maxOutputTokens,
             temperature: temperature,
             topP: topP,
@@ -550,6 +738,7 @@ class LocalServerService extends ChangeNotifier {
     required String modelId,
     required String prompt,
     required String systemPrompt,
+    required List<InferenceMessage> history,
     required int maxOutputTokens,
     required double temperature,
     required double topP,
@@ -567,6 +756,7 @@ class LocalServerService extends ChangeNotifier {
         modelId: modelId,
         prompt: prompt,
         systemPrompt: systemPrompt,
+        history: history,
         maxOutputTokens: maxOutputTokens,
         temperature: temperature,
         topP: topP,
@@ -609,20 +799,6 @@ class LocalServerService extends ChangeNotifier {
       );
     }
     yield utf8.encode('data: [DONE]\n\n');
-  }
-
-  static String _lastMessage(
-    Map<String, dynamic> payload, {
-    required String role,
-  }) {
-    final messages = payload['messages'];
-    if (messages is! List) return '';
-    for (final raw in messages.reversed) {
-      if (raw is Map && raw['role'] == role) {
-        return raw['content']?.toString() ?? '';
-      }
-    }
-    return '';
   }
 
   void _sharedModelsChanged() {
@@ -699,38 +875,12 @@ class LocalServerService extends ChangeNotifier {
         return response.change(headers: _corsHeaders(request));
       };
 
-  static final Map<String, List<int>> _requestTimes = {};
-  static const int _kMaxRequestsPerMinute = 60;
-  static const int _kWindowMs = 60000;
-  static Middleware get _rateLimitMiddleware =>
+  static Middleware get _payloadLimitMiddleware =>
       (Handler inner) => (Request request) async {
         if (request.contentLength != null &&
             request.contentLength! > kMaxLocalServerPayloadBytes) {
           return _payloadTooLargeResponse();
         }
-
-        final forwarded = request.headers['x-forwarded-for'];
-        final clientKey = forwarded?.split(',').first.trim() ?? 'peer';
-        final now = DateTime.now().millisecondsSinceEpoch;
-
-        final times = _requestTimes.putIfAbsent(clientKey, () => []);
-        times.removeWhere((t) => now - t > _kWindowMs);
-
-        if (times.length >= _kMaxRequestsPerMinute) {
-          return Response(
-            429,
-            body: json.encode({
-              'error': {
-                'message':
-                    'Rate limit exceeded. Maximum $_kMaxRequestsPerMinute requests per minute.',
-                'type': 'rate_limit_error',
-              },
-            }),
-            headers: {'content-type': 'application/json', 'retry-after': '60'},
-          );
-        }
-
-        times.add(now);
         return inner(request);
       };
 
@@ -744,34 +894,6 @@ class LocalServerService extends ChangeNotifier {
     }),
     headers: {'content-type': 'application/json'},
   );
-
-  static Middleware get _authMiddleware =>
-      (Handler inner) => (Request request) async {
-        if (isPublicLocalServerMetadataRequest(
-          request.method,
-          request.url.path,
-        )) {
-          return inner(request);
-        }
-        final auth = request.headers['authorization'] ?? '';
-        final token = auth.startsWith('Bearer ')
-            ? auth.substring(7).trim()
-            : '';
-        final apiKey = _instance._apiKey ?? '';
-        final lanAccessToken = _instance._lanAccessToken;
-        if ((apiKey.isEmpty && lanAccessToken == null) ||
-            (token != apiKey && token != lanAccessToken)) {
-          return Response.unauthorized(
-            json.encode({
-              'error': {
-                'message': 'Invalid API key',
-                'type': 'authentication_error',
-              },
-            }),
-          );
-        }
-        return inner(request);
-      };
 
   static Map<String, String> _corsHeaders(Request request) => {
     'access-control-allow-origin': '*',

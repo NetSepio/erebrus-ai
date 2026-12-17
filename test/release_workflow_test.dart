@@ -103,4 +103,31 @@ void main() {
       expect(block, contains("github.ref_type == 'tag'"));
     });
   });
+
+  test('pins third-party actions by commit SHA', () {
+    // Every job sees the workflow-level secrets and build-android holds the
+    // signing keys, so a moved tag on a third-party action would run someone
+    // else's code with them. GitHub's own actions/* and local actions are
+    // left on their tags.
+    final uses = RegExp(r'^\s*(?:-\s+)?uses:\s*(\S+)(.*)$', multiLine: true)
+        .allMatches(workflow.readAsStringSync())
+        .map((match) => (match.group(1)!, match.group(2)!.trim()))
+        .where(
+          (use) => !use.$1.startsWith('actions/') && !use.$1.startsWith('./'),
+        )
+        .toList();
+    expect(uses, isNotEmpty);
+    for (final (action, comment) in uses) {
+      expect(
+        action,
+        matches(RegExp(r'^[\w.-]+/[\w./-]+@[0-9a-f]{40}$')),
+        reason: '$action must be pinned to a full commit SHA.',
+      );
+      expect(
+        comment,
+        matches(RegExp(r'^# v\d+\.\d+\.\d+$')),
+        reason: '$action needs its release tag in a comment.',
+      );
+    }
+  });
 }

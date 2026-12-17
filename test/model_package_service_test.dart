@@ -10,6 +10,9 @@ void main() {
   late Directory temporaryDirectory;
   late HttpServer server;
   final payloads = <String, List<int>>{};
+  final ranges = <String?>[];
+  // When set, the server sends this many bytes of /drop.gguf, then hangs up.
+  int? dropAfter;
   String url(String path) =>
       'http://${server.address.host}:${server.port}$path';
 
@@ -20,7 +23,29 @@ void main() {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       final payload = payloads[request.uri.path];
-      if (payload == null) {
+      final range = request.headers.value(HttpHeaders.rangeHeader);
+      ranges.add(range);
+      final start = int.tryParse(
+        RegExp(r'bytes=(\d+)-').firstMatch(range ?? '')?.group(1) ?? '',
+      );
+      if (payload != null && start != null) {
+        request.response.statusCode = HttpStatus.partialContent;
+        request.response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes $start-${payload.length - 1}/${payload.length}',
+        );
+        request.response.contentLength = payload.length - start;
+        request.response.add(payload.sublist(start));
+      } else if (payload != null &&
+          request.uri.path == '/drop.gguf' &&
+          dropAfter != null) {
+        request.response.contentLength = payload.length;
+        final socket = await request.response.detachSocket();
+        socket.add(payload.sublist(0, dropAfter!));
+        await socket.flush();
+        socket.destroy();
+        return;
+      } else if (payload == null) {
         request.response.statusCode = HttpStatus.notFound;
       } else {
         request.response.contentLength = payload.length;
@@ -43,6 +68,8 @@ void main() {
     await server.close(force: true);
     await temporaryDirectory.delete(recursive: true);
     payloads.clear();
+    ranges.clear();
+    dropAfter = null;
   });
 
   test(
@@ -210,6 +237,81 @@ void main() {
     );
     await restored.loadIndex();
     expect(restored.canRollback(second.id), isTrue);
+  });
+
+  test('a download that drops resumes on the next attempt', () async {
+    final bytes = List<int>.generate(256 * 1024, (index) => index % 249);
+    payloads['/drop.gguf'] = bytes;
+    dropAfter = 100 * 1024;
+    final variant = _variant(
+      id: 'resume-q8',
+      bytes: bytes,
+      url: url('/drop.gguf'),
+    );
+    final service = ModelPackageService(
+      modelsDirectoryProvider: () async => temporaryDirectory,
+    );
+
+    await expectLater(service.downloadVariant(variant), throwsA(anything));
+    final partial = File(
+      '${temporaryDirectory.path}/.resume-q8.part/model.gguf.part',
+    );
+    expect(await partial.length(), 100 * 1024);
+
+    dropAfter = null;
+    final installed = await service.downloadVariant(variant);
+    expect(ranges.last, 'bytes=${100 * 1024}-');
+    expect(installed.runnable, isTrue);
+    expect(
+      installed.files.single.sha256,
+      sha256.convert(bytes).toString(),
+    );
+    expect(
+      await File((await service.packagePath(variant.id))!).readAsBytes(),
+      bytes,
+    );
+    expect(
+      await Directory('${temporaryDirectory.path}/.resume-q8.part').exists(),
+      isFalse,
+    );
+  });
+
+  test('clears staging folders that will not be resumed', () async {
+    final bytes = utf8.encode('installed fixture');
+    payloads['/model.gguf'] = bytes;
+    final service = ModelPackageService(
+      modelsDirectoryProvider: () async => temporaryDirectory,
+    );
+    await service.downloadVariant(
+      _variant(id: 'done-q8', bytes: bytes, url: url('/model.gguf')),
+    );
+    Future<Directory> staging(String name, {DateTime? touched}) async {
+      final directory = Directory('${temporaryDirectory.path}/$name');
+      final file = File('${directory.path}/model.gguf.part');
+      await file.create(recursive: true);
+      if (touched != null) {
+        await file.setLastModified(touched);
+      }
+      return directory;
+    }
+
+    final legacy = await staging(
+      '.old-q8.1b4e28ba-2fa1-11d2-883f-0016d3cca427.part',
+    );
+    final installed = await staging('.done-q8.part');
+    final abandoned = await staging(
+      '.abandoned-q8.part',
+      touched: DateTime.now().subtract(const Duration(days: 8)),
+    );
+    final recent = await staging('.recent-q8.part');
+
+    await ModelPackageService(
+      modelsDirectoryProvider: () async => temporaryDirectory,
+    ).loadIndex();
+    expect(await legacy.exists(), isFalse);
+    expect(await installed.exists(), isFalse);
+    expect(await abandoned.exists(), isFalse);
+    expect(await recent.exists(), isTrue);
   });
 }
 

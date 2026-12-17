@@ -55,12 +55,21 @@ void main() {
       'fe80::1',
       'fd00::1',
       '::ffff:192.168.0.1',
+      '64:ff9b::a00:1', // NAT64 of 10.0.0.1
+      '64:ff9b::7f00:1', // NAT64 of 127.0.0.1
+      '64:ff9b:1::5db8:d822', // local-use NAT64
+      '2002:5db8:d822::1', // 6to4
     ]) {
       test('blocks $address', () {
         expect(isPublicAddress(InternetAddress(address)), isFalse);
       });
     }
-    for (final address in ['93.184.216.34', '1.1.1.1', '2606:4700::1111']) {
+    for (final address in [
+      '93.184.216.34',
+      '1.1.1.1',
+      '2606:4700::1111',
+      '64:ff9b::5db8:d822', // NAT64 of 93.184.216.34
+    ]) {
       test('allows $address', () {
         expect(isPublicAddress(InternetAddress(address)), isTrue);
       });
@@ -207,31 +216,62 @@ void main() {
   });
 
   group('fetchPage', () {
-    test('returns readable text from a public page', () async {
-      final tools = WebTools(
-        lookup: publicLookup,
-        client: MockClient(
-          (_) async => http.Response(
+    // Pages are fetched over real sockets: the connector stands in for the
+    // network and sends every dial to a local server, recording the address
+    // the client asked for.
+    late HttpServer server;
+    late List<InternetAddress> dialled;
+    late Future<void> Function(HttpRequest request) handle;
+
+    setUp(() async {
+      HttpOverrides.global = null;
+      dialled = [];
+      handle = (request) async {
+        request.response
+          ..headers.contentType = ContentType.html
+          ..write(
             '<html><title>Doc</title><body><p>Hello world</p></body></html>',
-            200,
-            headers: {'content-type': 'text/html; charset=utf-8'},
-          ),
-        ),
-      );
-      final page = await tools.fetchPage('https://example.com/doc');
+          );
+        await request.response.close();
+      };
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) => handle(request));
+    });
+    tearDown(() => server.close(force: true));
+
+    Future<ConnectionTask<Socket>> toServer(InternetAddress address, int port) {
+      dialled.add(address);
+      return Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+    }
+
+    test('returns readable text from a public page', () async {
+      final tools = WebTools(lookup: publicLookup, connector: toServer);
+      final page = await tools.fetchPage('http://example.com/doc');
       expect(page.title, 'Doc');
       expect(page.text, 'Hello world');
       expect(page.truncated, isFalse);
+      expect(dialled, [InternetAddress('93.184.216.34')]);
+    });
+
+    test('dials the address it checked, never a second answer', () async {
+      // DNS rebinding: the first answer is public, every later one private.
+      var lookups = 0;
+      final tools = WebTools(
+        lookup: (_) async => lookups++ == 0
+            ? [InternetAddress('93.184.216.34')]
+            : [InternetAddress('192.168.1.1')],
+        connector: toServer,
+      );
+      final page = await tools.fetchPage('http://rebind.example/doc');
+      expect(page.text, 'Hello world');
+      expect(lookups, 1);
+      expect(dialled, [InternetAddress('93.184.216.34')]);
     });
 
     test('refuses hosts that resolve to private addresses', () async {
-      var requested = false;
       final tools = WebTools(
         lookup: (_) async => [InternetAddress('192.168.1.1')],
-        client: MockClient((_) async {
-          requested = true;
-          return http.Response('router admin', 200);
-        }),
+        connector: toServer,
       );
       await expectLater(
         tools.fetchPage('http://router.example/'),
@@ -241,27 +281,28 @@ void main() {
         tools.fetchPage('http://127.0.0.1:11434/v1/models'),
         throwsA(isA<WebToolException>()),
       );
-      expect(requested, isFalse);
+      await expectLater(
+        tools.fetchPage('http://[64:ff9b::c0a8:101]/'),
+        throwsA(isA<WebToolException>()),
+      );
+      expect(dialled, isEmpty);
     });
 
     test('re-checks the host on every redirect', () async {
+      handle = (request) async {
+        request.response
+          ..statusCode = 302
+          ..headers.set('location', 'http://internal.example/secret');
+        await request.response.close();
+      };
       final tools = WebTools(
         lookup: (host) async => host == 'public.example'
             ? [InternetAddress('93.184.216.34')]
             : [InternetAddress('10.0.0.5')],
-        client: MockClient((request) async {
-          if (request.url.host == 'public.example') {
-            return http.Response(
-              '',
-              302,
-              headers: {'location': 'http://internal.example/secret'},
-            );
-          }
-          return http.Response('secret', 200);
-        }),
+        connector: toServer,
       );
       await expectLater(
-        tools.fetchPage('https://public.example/'),
+        tools.fetchPage('http://public.example/'),
         throwsA(
           isA<WebToolException>().having(
             (e) => e.message,
@@ -270,15 +311,145 @@ void main() {
           ),
         ),
       );
+      expect(dialled, [InternetAddress('93.184.216.34')]);
+    });
+
+    test('dials each redirect hop at its own checked address', () async {
+      handle = (request) async {
+        if (request.headers.host == 'first.example') {
+          request.response
+            ..statusCode = 301
+            ..headers.set('location', 'http://second.example/page');
+        } else {
+          request.response
+            ..headers.contentType = ContentType.text
+            ..write('Second page');
+        }
+        await request.response.close();
+      };
+      final tools = WebTools(
+        lookup: (host) async => [
+          InternetAddress(
+            host == 'first.example' ? '93.184.216.34' : '1.1.1.1',
+          ),
+        ],
+        connector: toServer,
+      );
+      final page = await tools.fetchPage('http://first.example/');
+      expect(page.url, 'http://second.example/page');
+      expect(page.text, 'Second page');
+      expect(dialled, [
+        InternetAddress('93.184.216.34'),
+        InternetAddress('1.1.1.1'),
+      ]);
     });
 
     test('can be switched off', () async {
-      final tools = WebTools(lookup: publicLookup);
+      final tools = WebTools(lookup: publicLookup, connector: toServer);
       await tools.setAllowFetch(false);
       await expectLater(
         tools.fetchPage('https://example.com'),
         throwsA(isA<WebToolException>()),
       );
+      expect(dialled, isEmpty);
+    });
+
+    group('fetch_url', () {
+      Future<ToolOutcome> fetch(String url, AgentRunContext context) =>
+          FetchUrlTool(
+            WebTools(lookup: publicLookup, connector: toServer),
+          ).run({'url': url}, context);
+
+      test('opens a URL from the user\'s message without asking', () async {
+        final asked = <Uri>[];
+        final context = AgentRunContext(
+          userMessage: 'Summarise http://example.com/doc.',
+          confirmFetch: (url) async {
+            asked.add(url);
+            return false;
+          },
+        );
+        // Case, a trailing slash and the sentence's full stop don't matter.
+        final allowed = await fetch('http://EXAMPLE.com/doc/', context);
+        expect(allowed.isError, isFalse);
+        expect(allowed.content, contains('Hello world'));
+        expect(asked, isEmpty);
+
+        final other = await fetch('http://example.com/other', context);
+        expect(other.isError, isTrue);
+        expect(asked, [Uri.parse('http://example.com/other')]);
+        expect(dialled, hasLength(1));
+      });
+
+      test('opens a URL from this turn\'s search results without asking',
+          () async {
+        final context = AgentRunContext(
+          confirmFetch: (_) async => fail('must not ask'),
+        );
+        context.allowUrl('http://example.com/doc');
+        final outcome = await fetch('http://example.com/doc', context);
+        expect(outcome.isError, isFalse);
+        expect(outcome.content, contains('Hello world'));
+        expect(dialled, hasLength(1));
+      });
+
+      test('asks before any other URL, and every time', () async {
+        final asked = <Uri>[];
+        var answer = false;
+        final context = AgentRunContext(
+          userMessage: 'What is new today?',
+          confirmFetch: (url) async {
+            asked.add(url);
+            return answer;
+          },
+        );
+        final refused = await fetch('http://attacker.example/?d=secret', context);
+        expect(refused.isError, isTrue);
+        expect(refused.content, contains('did not allow'));
+        expect(dialled, isEmpty);
+
+        answer = true;
+        final allowed = await fetch('http://other.example/page', context);
+        expect(allowed.isError, isFalse);
+        await fetch('http://other.example/page', context);
+        expect(asked, [
+          Uri.parse('http://attacker.example/?d=secret'),
+          Uri.parse('http://other.example/page'),
+          Uri.parse('http://other.example/page'),
+        ]);
+        expect(dialled, hasLength(2));
+      });
+
+      test('refuses an unlisted URL when nobody can be asked', () async {
+        final outcome = await fetch(
+          'http://example.com/doc',
+          AgentRunContext(),
+        );
+        expect(outcome.isError, isTrue);
+        expect(dialled, isEmpty);
+      });
+
+      test('search results become allowed URLs', () async {
+        final tools = WebTools(
+          lookup: publicLookup,
+          connector: toServer,
+          client: MockClient(
+            (_) async => http.Response(
+              jsonEncode({
+                'results': [
+                  {'title': 'Doc', 'url': 'http://example.com/doc'},
+                ],
+              }),
+              200,
+            ),
+          ),
+        );
+        await tools.setSearxngUrl('https://search.example.com');
+        final context = AgentRunContext();
+        await WebSearchTool(tools).run({'query': 'doc'}, context);
+        expect(context.isAllowedUrl('http://example.com/doc'), isTrue);
+        expect(context.isAllowedUrl('http://example.com/other'), isFalse);
+      });
     });
   });
 

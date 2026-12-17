@@ -674,11 +674,16 @@ class _MessageTile extends StatelessWidget {
       );
     }
 
+    final approval = ChatService.instance.pendingFetchApproval;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (message.activity.isNotEmpty) ...[
           _ToolActivityList(activity: message.activity),
+          const SizedBox(height: 10),
+        ],
+        if (approval != null && approval.messageId == message.id) ...[
+          _FetchApprovalCard(url: approval.url),
           const SizedBox(height: 10),
         ],
         if (message.text.isNotEmpty || message.activity.isEmpty)
@@ -753,13 +758,15 @@ class _MessageTile extends StatelessWidget {
                   ),
                 if (message.meta?.isNotEmpty == true ||
                     message.tokensPerSecond != null ||
-                    message.truncated)
+                    message.truncated ||
+                    message.stopped)
                   Text(
                     [
                       message.meta ?? '',
                       if (message.tokensPerSecond != null)
                         '${_formatTokenRate(message.tokensPerSecond!)} TOK/S',
                       if (message.truncated) 'MAX TOKENS REACHED',
+                      if (message.stopped) 'STOPPED',
                     ].where((part) => part.isNotEmpty).join(' · '),
                     overflow: TextOverflow.ellipsis,
                     style: AppText.mono(10, color: AppColors.textFaint),
@@ -927,7 +934,8 @@ class _ComposerState extends State<_Composer> {
 
   Future<void> _send() async {
     final text = _controller.text.trim();
-    if (text.isEmpty) return;
+    // While an answer streams the draft stays; Stop ends the answer first.
+    if (text.isEmpty || _busy || ChatService.instance.isGenerating) return;
     final app = AppScope.of(context);
     if (app.selectedModelIsLocal && !app.selectedModelLoaded) {
       // Keep the draft; loading is the user's explicit choice.
@@ -1004,7 +1012,6 @@ class _ComposerState extends State<_Composer> {
                       child: TextField(
                         controller: _controller,
                         focusNode: _focusNode,
-                        enabled: !_busy,
                         style: AppText.grotesk(14),
                         cursorColor: AppColors.accent,
                         decoration: InputDecoration(
@@ -1028,29 +1035,55 @@ class _ComposerState extends State<_Composer> {
                       onTap: () => _toggleWebSearch(app),
                     ),
                     const SizedBox(width: 6),
-                    GestureDetector(
-                      onTap: _busy ? null : _send,
-                      child: Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: _busy ? AppColors.textMuted : AppColors.accent,
-                          borderRadius: BorderRadius.circular(11),
-                          boxShadow: [
-                            BoxShadow(
-                              color: AppColors.accent.withA(0.6),
-                              blurRadius: 18,
-                              offset: const Offset(0, 6),
-                              spreadRadius: -6,
+                    AnimatedBuilder(
+                      animation: ChatService.instance,
+                      builder: (context, _) {
+                        final generating = ChatService.instance.isGenerating;
+                        return Tooltip(
+                          message: generating ? 'Stop' : 'Send',
+                          child: GestureDetector(
+                            onTap: generating
+                                ? ChatService.instance.stop
+                                : _busy
+                                ? null
+                                : _send,
+                            child: Container(
+                              width: 36,
+                              height: 36,
+                              decoration: BoxDecoration(
+                                color: generating
+                                    ? AppColors.surface3
+                                    : _busy
+                                    ? AppColors.textMuted
+                                    : AppColors.accent,
+                                border: generating
+                                    ? Border.all(color: AppColors.strokeHi)
+                                    : null,
+                                borderRadius: BorderRadius.circular(11),
+                                boxShadow: [
+                                  if (!generating)
+                                    BoxShadow(
+                                      color: AppColors.accent.withA(0.6),
+                                      blurRadius: 18,
+                                      offset: const Offset(0, 6),
+                                      spreadRadius: -6,
+                                    ),
+                                ],
+                              ),
+                              child: Icon(
+                                generating
+                                    ? Symbols.stop
+                                    : Symbols.arrow_upward,
+                                size: 19,
+                                fill: generating ? 1 : null,
+                                color: generating
+                                    ? AppColors.textPrimary
+                                    : AppColors.onAccent,
+                              ),
                             ),
-                          ],
-                        ),
-                        child: const Icon(
-                          Symbols.arrow_upward,
-                          size: 19,
-                          color: AppColors.onAccent,
-                        ),
-                      ),
+                          ),
+                        );
+                      },
                     ),
                   ],
                 ),
@@ -1263,6 +1296,66 @@ class _ToolActivityList extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+/// Asks whether the model may open a page that was in neither the user's
+/// message nor this turn's search results. A page can tell a model to send
+/// the conversation to an address of its choosing, so this is the user's
+/// call each time.
+class _FetchApprovalCard extends StatelessWidget {
+  const _FetchApprovalCard({required this.url});
+
+  final Uri url;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: AppColors.surface2,
+        border: Border.all(color: AppColors.strokeHi),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Open this page?',
+            style: AppText.grotesk(13, weight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'The model wants to open a page that was not in your message or '
+            'the search results. Anything in its address is sent to that '
+            'site.',
+            style: AppText.grotesk(12, color: AppColors.textMuted),
+          ),
+          const SizedBox(height: 6),
+          SelectableText(
+            url.toString(),
+            maxLines: 3,
+            style: AppText.mono(11.5, color: AppColors.textSecondary),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              TextButton(
+                onPressed: () => ChatService.instance.answerFetchApproval(true),
+                child: const Text('Allow once'),
+              ),
+              TextButton(
+                onPressed: () =>
+                    ChatService.instance.answerFetchApproval(false),
+                child: const Text('Don\'t allow'),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

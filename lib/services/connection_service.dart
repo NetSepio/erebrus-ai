@@ -16,9 +16,21 @@ import 'path/quantum_path.dart';
 import 'reachability.dart';
 
 class ConnectionException implements Exception {
-  const ConnectionException(this.message);
+  const ConnectionException(
+    this.message, {
+    this.status,
+    this.needsPairing = false,
+  });
 
   final String message;
+
+  /// The HTTP status the server answered with, when there was one.
+  final int? status;
+
+  /// An Erebrus AI node refused to load or unload a model because this
+  /// device holds only the token it broadcasts over mDNS (D4). Pairing with
+  /// the node's QR code or key fixes it.
+  final bool needsPairing;
 
   @override
   String toString() => message;
@@ -675,12 +687,23 @@ class ConnectionService extends ChangeNotifier {
             '${connection.provider.label} manages model memory itself.',
           );
         case ModelControl.erebrus:
-          await _postJson(
-            _join(connection.apiBase, ['models', load ? 'load' : 'unload']),
-            headers,
-            {'model': modelId},
-            load: load,
-          );
+          try {
+            await _postJson(
+              _join(connection.apiBase, ['models', load ? 'load' : 'unload']),
+              headers,
+              {'model': modelId},
+              load: load,
+            );
+          } on ConnectionException catch (error) {
+            // A node accepts load and unload only with its persistent key,
+            // not the token it broadcasts over mDNS (D4).
+            if (error.status != 403) rethrow;
+            throw ConnectionException(
+              error.message,
+              status: 403,
+              needsPairing: true,
+            );
+          }
         case ModelControl.llamaServerRouter:
           final router =
               _llamaRouter[connection.id] ??
@@ -841,10 +864,12 @@ class ConnectionService extends ChangeNotifier {
       throw ConnectionException(
         message ??
             'The server rejected the API key (HTTP ${response.statusCode}).',
+        status: response.statusCode,
       );
     }
     throw ConnectionException(
       message ?? 'The server returned HTTP ${response.statusCode}.',
+      status: response.statusCode,
     );
   }
 

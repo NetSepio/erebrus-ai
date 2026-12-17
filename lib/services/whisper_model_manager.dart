@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'resumable_download.dart';
 import 'storage_service.dart';
 import 'power_service.dart';
 
@@ -221,41 +222,44 @@ class WhisperModelManager extends ChangeNotifier {
     notifyListeners();
     await PowerService.instance.startDownload(spec.displayName);
 
-    final staging = File('${destination.path}.part');
+    // Verified here before it replaces the active model. Its own `.part`
+    // stays after a network error, so the next attempt resumes.
+    final staging = File('${destination.path}.download');
     final previous = File('${destination.path}.previous');
     final client = _httpClientProvider();
     _activeClient = client;
-    IOSink? sink;
     try {
-      if (await staging.exists()) await staging.delete();
-      final request = await client.getUrl(Uri.parse(spec.downloadUrl));
-      final response = await request.close();
-      if (response.statusCode != HttpStatus.ok) {
-        throw HttpException(
-          'Whisper model download returned HTTP ${response.statusCode}',
+      // Left by versions that could not resume.
+      final legacyPart = File('${destination.path}.part');
+      if (await legacyPart.exists()) await legacyPart.delete();
+      try {
+        await downloadResumable(
+          client: client,
+          url: Uri.parse(spec.downloadUrl),
+          destination: staging,
+          expectedBytes: spec.sizeBytes,
+          expectedSha256: spec.sha256,
+          isCancelled: () => _cancelRequested,
+          onProgress: (received, _) {
+            _receivedBytes = received;
+            notifyListeners();
+            unawaited(
+              PowerService.instance.updateDownload(spec.displayName, progress),
+            );
+          },
         );
-      }
-      sink = staging.openWrite();
-      await for (final chunk in response) {
-        if (_cancelRequested) throw const WhisperDownloadCancelled();
-        sink.add(chunk);
-        _receivedBytes = _receivedBytes + chunk.length;
-        notifyListeners();
-        unawaited(
-          PowerService.instance.updateDownload(spec.displayName, progress),
+      } on DownloadIntegrityException catch (error) {
+        throw StateError(
+          error.code == 'checksum_mismatch'
+              ? 'Whisper model checksum verification failed'
+              : 'Whisper model size mismatch',
+        );
+      } on DownloadStatusException catch (error) {
+        throw HttpException(
+          'Whisper model download returned HTTP ${error.statusCode}',
         );
       }
       if (_cancelRequested) throw const WhisperDownloadCancelled();
-      await sink.close();
-      sink = null;
-      final size = await staging.length();
-      if (size != spec.sizeBytes) {
-        throw StateError('Whisper model size mismatch: $size');
-      }
-      final digest = await sha256.bind(staging.openRead()).first;
-      if (digest.toString() != spec.sha256) {
-        throw StateError('Whisper model checksum verification failed');
-      }
       final oldManifest = await _readManifest(directory);
       Map<String, Object?>? oldActive = _slot(oldManifest, 'active');
       var rollbackSlot = _slot(oldManifest, 'previous');
@@ -293,16 +297,23 @@ class WhisperModelManager extends ChangeNotifier {
       _verification = Future<String?>.value(destination.path);
       return destination.path;
     } on Object catch (error) {
+      final partial = File('${staging.path}.part');
       if (_cancelRequested) {
         _failure = '';
-        if (await staging.exists()) await staging.delete();
+        for (final file in [staging, partial]) {
+          if (await file.exists()) await file.delete();
+        }
         throw const WhisperDownloadCancelled();
       }
       _failure = error.toString();
       if (await staging.exists()) await staging.delete();
+      if (error is! IOException &&
+          error is! TimeoutException &&
+          await partial.exists()) {
+        await partial.delete();
+      }
       rethrow;
     } finally {
-      await sink?.close();
       client.close(force: true);
       _activeClient = null;
       _downloading = false;
@@ -319,6 +330,8 @@ class WhisperModelManager extends ChangeNotifier {
       spec.filename,
       '${spec.filename}.previous',
       '${spec.filename}.part',
+      '${spec.filename}.download',
+      '${spec.filename}.download.part',
       '${spec.filename}.slots.json',
     ]) {
       final file = File(p.join(directory.path, name));

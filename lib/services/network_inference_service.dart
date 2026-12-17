@@ -28,6 +28,15 @@ class NetworkInferenceException implements Exception {
   String toString() => message;
 }
 
+/// Ends a generation the user stopped. It is not a failure: the partial
+/// answer stays, with no error text.
+class GenerationCancelledException implements Exception {
+  const GenerationCancelledException();
+
+  @override
+  String toString() => 'Stopped';
+}
+
 /// One prior turn sent with a network request so remote models see context.
 class NetworkChatTurn {
   const NetworkChatTurn({required this.role, required this.content});
@@ -39,9 +48,12 @@ class NetworkChatTurn {
 /// Streams OpenAI-compatible completions from another Erebrus node on LAN or
 /// from a user-configured connection (llama.cpp, Ollama, OpenAI, …).
 class NetworkInferenceService extends ChangeNotifier {
-  NetworkInferenceService({http.Client? client})
-    : _client = client ?? _pathClient(),
-      _ownsClient = client == null;
+  NetworkInferenceService({
+    http.Client? client,
+    this.firstByteTimeout = const Duration(minutes: 2),
+    this.idleTimeout = const Duration(seconds: 60),
+  }) : _client = client ?? _pathClient(),
+       _ownsClient = client == null;
 
   /// Every request decides its path first (docs/PQ_PLAN.md A1).
   static http.Client _pathClient() =>
@@ -53,6 +65,23 @@ class NetworkInferenceService extends ChangeNotifier {
   http.Client _client;
   final bool _ownsClient;
   bool _isGenerating = false;
+
+  /// How long a request may wait for the response, and then for its first
+  /// answer chunk. A remote node may load the model first, so it is long.
+  final Duration firstByteTimeout;
+
+  /// How long the answer may pause between chunks once it has started. A
+  /// Wi-Fi drop without a TCP reset otherwise leaves the stream open forever.
+  final Duration idleTimeout;
+
+  /// Counts generations, so a stopped one that is still unwinding can't end
+  /// the one started after it.
+  int _run = 0;
+  int? _cancelledRun;
+
+  /// Completed by [cancel], so a request still waiting for its response or
+  /// its next chunk ends at once, whatever the client does.
+  Completer<void>? _stopSignal;
 
   bool get isGenerating => _isGenerating;
 
@@ -83,7 +112,7 @@ class NetworkInferenceService extends ChangeNotifier {
     List<String> stop = const [],
     PathListener? onPath,
   }) async* {
-    _begin(target, onPath);
+    final run = _begin(target, onPath);
     try {
       final body = _requestBody(
         target: target,
@@ -101,6 +130,7 @@ class NetworkInferenceService extends ChangeNotifier {
         stop: stop,
       );
       await for (final choice in _streamChoices(target, body)) {
+        _throwIfCancelled(run);
         final delta = choice['delta'];
         final message = choice['message'];
         final content = delta is Map
@@ -110,8 +140,12 @@ class NetworkInferenceService extends ChangeNotifier {
             : null;
         if (content != null && content.isNotEmpty) yield content;
       }
+      _throwIfCancelled(run);
+    } on Object {
+      _throwIfCancelled(run);
+      rethrow;
     } finally {
-      _end();
+      _end(run);
     }
   }
 
@@ -133,7 +167,7 @@ class NetworkInferenceService extends ChangeNotifier {
     List<String> stop = const [],
     PathListener? onPath,
   }) async* {
-    _begin(target, onPath);
+    final run = _begin(target, onPath);
     try {
       final byName = {for (final tool in tools) tool.name: tool};
       final messages = <Map<String, Object?>>[
@@ -165,6 +199,7 @@ class NetworkInferenceService extends ChangeNotifier {
         final text = StringBuffer();
         final calls = <int, _PendingToolCall>{};
         await for (final choice in _streamChoices(target, body)) {
+          _throwIfCancelled(run);
           final delta = choice['delta'] ?? choice['message'];
           if (delta is! Map) continue;
           final content = delta['content']?.toString();
@@ -194,6 +229,8 @@ class NetworkInferenceService extends ChangeNotifier {
           }
         }
 
+        // A stopped turn runs no tool it asked for.
+        _throwIfCancelled(run);
         final requested = calls.entries.toList()
           ..sort((a, b) => a.key.compareTo(b.key));
         if (requested.isEmpty) return;
@@ -252,6 +289,7 @@ class NetworkInferenceService extends ChangeNotifier {
               );
             }
           }
+          _throwIfCancelled(run);
           yield AgentToolFinished(id: id, outcome: outcome);
           messages.add({
             'role': 'tool',
@@ -261,12 +299,19 @@ class NetworkInferenceService extends ChangeNotifier {
           });
         }
       }
+    } on Object {
+      _throwIfCancelled(run);
+      rethrow;
     } finally {
-      _end();
+      _end(run);
     }
   }
 
-  void _begin(NetworkModelTarget target, PathListener? onPath) {
+  void _throwIfCancelled(int run) {
+    if (_cancelledRun == run) throw const GenerationCancelledException();
+  }
+
+  int _begin(NetworkModelTarget target, PathListener? onPath) {
     if (_isGenerating) {
       throw const NetworkInferenceException(
         'Another network response is already being generated.',
@@ -283,10 +328,13 @@ class NetworkInferenceService extends ChangeNotifier {
     if (client is PathSelectingClient) client.resetLastDecision();
     _onPath = onPath;
     _isGenerating = true;
+    _stopSignal = Completer<void>();
     notifyListeners();
+    return ++_run;
   }
 
-  void _end() {
+  void _end(int run) {
+    if (run != _run) return;
     _onPath = null;
     _isGenerating = false;
     notifyListeners();
@@ -373,11 +421,20 @@ class NetworkInferenceService extends ChangeNotifier {
     NetworkModelTarget target,
     Map<String, Object?> body,
   ) async* {
+    final stop = _stopSignal;
     try {
-      final response = await _sendWithRetry(target, body);
+      final response = await Future.any([
+        _sendWithRetry(target, body),
+        if (stop != null)
+          stop.future.then<http.StreamedResponse>(
+            (_) => throw const GenerationCancelledException(),
+          ),
+      ]).timeout(firstByteTimeout);
       _reportPath();
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        final text = await response.stream.bytesToString();
+        final text = await response.stream.bytesToString().timeout(
+          firstByteTimeout,
+        );
         final serverMsg = _errorMessage(text);
         if (target.isConnection &&
             (response.statusCode == 401 || response.statusCode == 403)) {
@@ -404,33 +461,56 @@ class NetworkInferenceService extends ChangeNotifier {
         );
       }
 
-      await for (final line
-          in response.stream
-              .transform(utf8.decoder)
-              .transform(const LineSplitter())) {
-        if (!line.startsWith('data:')) continue;
-        final data = line.substring(5).trim();
-        if (data.isEmpty || data == '[DONE]') continue;
-        final decoded = jsonDecode(data);
-        if (decoded is! Map) continue;
-        final error = decoded['error'];
-        if (error is Map) {
-          throw NetworkInferenceException(
-            error['message']?.toString() ?? 'Network inference failed.',
-          );
+      final lines = StreamIterator(
+        response.stream.transform(utf8.decoder).transform(const LineSplitter()),
+      );
+      // Cancelling the iterator ends a pending read with no more lines.
+      unawaited(stop?.future.then((_) => lines.cancel()));
+      // SSE comments (a node's `: connected` while it loads the model) keep
+      // the first deadline; once data flows, a pause longer than the idle
+      // timeout ends the request.
+      var answering = false;
+      try {
+        while (await lines.moveNext().timeout(
+          answering ? idleTimeout : firstByteTimeout,
+        )) {
+          final line = lines.current;
+          if (!line.startsWith('data:')) continue;
+          answering = true;
+          final data = line.substring(5).trim();
+          if (data.isEmpty || data == '[DONE]') continue;
+          final decoded = jsonDecode(data);
+          if (decoded is! Map) continue;
+          final error = decoded['error'];
+          if (error is Map) {
+            throw NetworkInferenceException(
+              error['message']?.toString() ?? 'Network inference failed.',
+            );
+          }
+          final choices = decoded['choices'];
+          if (choices is! List || choices.isEmpty || choices.first is! Map) {
+            continue;
+          }
+          yield choices.first as Map;
         }
-        final choices = decoded['choices'];
-        if (choices is! List || choices.isEmpty || choices.first is! Map) {
-          continue;
-        }
-        yield choices.first as Map;
+      } finally {
+        await lines.cancel();
       }
     } on NetworkInferenceException {
+      rethrow;
+    } on GenerationCancelledException {
       rethrow;
     } on PathBlockedException catch (blocked) {
       // Refused before any byte was sent.
       _onPath?.call(blocked.decision);
       throw NetworkInferenceException(blocked.message, code: blocked.reason);
+    } on TimeoutException {
+      // The request may still hold a connection: drop it.
+      if (_ownsClient) _replaceClient();
+      throw NetworkInferenceException(
+        '${target.nodeName} stopped responding. The connection may have '
+        'dropped; check the network and try again.',
+      );
     } on Object catch (error) {
       // A full-tunnel VPN swallows requests to the local network: say so
       // rather than blaming the host.
@@ -459,12 +539,23 @@ class NetworkInferenceService extends ChangeNotifier {
     }
   }
 
+  /// Stops the generation in progress. Its stream ends with
+  /// [GenerationCancelledException].
   Future<void> cancel() async {
     if (!_isGenerating) return;
-    _client.close();
-    if (_ownsClient) _client = _pathClient();
+    _cancelledRun = _run;
+    final stop = _stopSignal;
+    if (stop != null && !stop.isCompleted) stop.complete();
+    _replaceClient();
     _isGenerating = false;
     notifyListeners();
+  }
+
+  /// Closes the client, ending any request still open, and starts a fresh
+  /// one when this service owns it.
+  void _replaceClient() {
+    _client.close();
+    if (_ownsClient) _client = _pathClient();
   }
 
   static String? _errorMessage(String body) {

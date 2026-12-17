@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'power_service.dart';
+import 'resumable_download.dart';
 import 'storage_service.dart';
 
 /// Model family a sherpa-onnx speech package runs.
@@ -342,17 +343,30 @@ class SpeechPackageManager extends ChangeNotifier {
     final client = _httpClientProvider();
     _activeClient = client;
     try {
-      if (await staging.exists()) await staging.delete(recursive: true);
+      // Kept from an interrupted attempt, so the download resumes.
       await staging.create(recursive: true);
+      var completedBytes = 0;
       for (final file in spec.files) {
-        await _download(client, file, File(p.join(staging.path, file.name)));
+        final target = File(p.join(staging.path, file.name));
+        if (!await _matches(target, file)) {
+          await _download(client, file, target, completedBytes);
+        }
+        completedBytes += file.sizeBytes;
+        _receivedBytes = completedBytes;
       }
       if (await destination.exists()) await destination.delete(recursive: true);
       await staging.rename(destination.path);
       _verification = Future<String?>.value(destination.path);
       return destination.path;
     } on Object catch (error) {
-      if (await staging.exists()) await staging.delete(recursive: true);
+      // A network or disk error keeps the staging folder to resume from; a
+      // cancel or a file that failed its checksum starts over.
+      final resumable =
+          !_cancelRequested &&
+          (error is IOException || error is TimeoutException);
+      if (!resumable && await staging.exists()) {
+        await staging.delete(recursive: true);
+      }
       if (_cancelRequested) {
         _failure = '';
         throw const SpeechPackageDownloadCancelled();
@@ -372,36 +386,36 @@ class SpeechPackageManager extends ChangeNotifier {
     HttpClient client,
     SpeechPackageFile file,
     File target,
+    int completedBytes,
   ) async {
-    final request = await client.getUrl(Uri.parse(file.downloadUrl));
-    final response = await request.close();
-    if (response.statusCode != HttpStatus.ok) {
-      throw HttpException(
-        '${file.name} download returned HTTP ${response.statusCode}',
-      );
-    }
-    final sink = target.openWrite();
-    var written = 0;
     try {
-      await for (final chunk in response) {
-        if (_cancelRequested) throw const SpeechPackageDownloadCancelled();
-        written += chunk.length;
-        if (written > file.sizeBytes) {
-          throw StateError('${file.name} is larger than its pinned size');
-        }
-        sink.add(chunk);
-        _receivedBytes += chunk.length;
-        notifyListeners();
-        unawaited(
-          PowerService.instance.updateDownload(spec.displayName, progress),
-        );
-      }
-    } finally {
-      await sink.close();
-    }
-    if (_cancelRequested) throw const SpeechPackageDownloadCancelled();
-    if (!await _matches(target, file)) {
-      throw StateError('${file.name} checksum verification failed');
+      await downloadResumable(
+        client: client,
+        url: Uri.parse(file.downloadUrl),
+        destination: target,
+        expectedBytes: file.sizeBytes,
+        expectedSha256: file.sha256,
+        isCancelled: () => _cancelRequested,
+        onProgress: (received, _) {
+          _receivedBytes = completedBytes + received;
+          notifyListeners();
+          unawaited(
+            PowerService.instance.updateDownload(spec.displayName, progress),
+          );
+        },
+      );
+    } on DownloadCancelledException {
+      throw const SpeechPackageDownloadCancelled();
+    } on DownloadIntegrityException catch (error) {
+      throw StateError(
+        error.code == 'checksum_mismatch'
+            ? '${file.name} checksum verification failed'
+            : '${file.name} is not its pinned size',
+      );
+    } on DownloadStatusException catch (error) {
+      throw HttpException(
+        '${file.name} download returned HTTP ${error.statusCode}',
+      );
     }
   }
 

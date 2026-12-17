@@ -86,4 +86,79 @@ void main() {
     expect(result.contextSize, 8192);
     expect(result.reason, contains('compressed q8_0/turbo3 KV enabled'));
   });
+  group('fitChatHistory', () {
+    InferenceMessage turn(String role, String content) =>
+        InferenceMessage(role: role, content: content);
+    List<String> describe(List<InferenceMessage> turns) => [
+      for (final turn in turns) '${turn.role}: ${turn.content}',
+    ];
+
+    test('keeps earlier turns so a follow-up has its context', () {
+      final fitted = fitChatHistory(
+        history: [
+          turn('user', 'Summarize this'),
+          turn('assistant', 'A long summary'),
+        ],
+        systemPrompt: 'Be brief',
+        prompt: 'make it shorter',
+        contextSize: 2048,
+        outputTokens: 768,
+      );
+      expect(describe(fitted), [
+        'user: Summarize this',
+        'assistant: A long summary',
+      ]);
+    });
+
+    test('alternates, starting with a question and ending with its answer',
+        () {
+      final fitted = fitChatHistory(
+        history: [
+          turn('assistant', 'Hello! How can I help?'),
+          turn('user', 'First'),
+          turn('user', 'and second'),
+          turn('system', 'ignored'),
+          turn('assistant', 'Answer'),
+          turn('user', 'Unanswered'),
+        ],
+        systemPrompt: '',
+        prompt: 'Next',
+        contextSize: 4096,
+        outputTokens: 512,
+      );
+      expect(describe(fitted), [
+        'user: First\n\nand second',
+        'assistant: Answer',
+      ]);
+    });
+
+    test('drops the oldest pairs first when the context is small', () {
+      final words = 'word ' * 120; // about 200 tokens each
+      final fitted = fitChatHistory(
+        history: [
+          turn('user', 'old $words'),
+          turn('assistant', 'old $words'),
+          turn('user', 'new $words'),
+          turn('assistant', 'new $words'),
+        ],
+        systemPrompt: '',
+        prompt: 'Next',
+        contextSize: 1024,
+        outputTokens: 512,
+      );
+      expect(fitted, hasLength(2));
+      expect(fitted.first.content, startsWith('new'));
+    });
+
+    test('sends no history when the prompt fills the context', () {
+      final fitted = fitChatHistory(
+        history: [turn('user', 'Hi'), turn('assistant', 'Hello')],
+        systemPrompt: '',
+        prompt: 'x' * 3000,
+        contextSize: 1024,
+        outputTokens: 256,
+      );
+      expect(fitted, isEmpty);
+    });
+  });
 }
