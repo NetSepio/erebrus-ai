@@ -6,9 +6,11 @@ import 'package:flutter/foundation.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../platform/secure_storage.dart';
+import '../path/path_selecting_client.dart' show AddressConnector;
 
 /// Where `web_search` sends queries.
 enum SearchProvider {
@@ -85,9 +87,16 @@ class WebToolException implements Exception {
 /// Web access is off until the user enables it and configures a provider.
 /// Keys live in secure storage only.
 class WebTools extends ChangeNotifier {
-  WebTools({http.Client? client, InternetAddressLookup? lookup})
-    : _client = client ?? http.Client(),
-      _lookup = lookup ?? InternetAddress.lookup;
+  /// [client] carries search requests. Page reads never use it: each one
+  /// dials the addresses [lookup] returned and that were checked, through
+  /// [connector] (tests only).
+  WebTools({
+    http.Client? client,
+    InternetAddressLookup? lookup,
+    @visibleForTesting AddressConnector? connector,
+  }) : _client = client ?? http.Client(),
+       _lookup = lookup ?? InternetAddress.lookup,
+       _connect = connector ?? Socket.startConnect;
 
   static final WebTools instance = WebTools();
 
@@ -108,6 +117,7 @@ class WebTools extends ChangeNotifier {
 
   final http.Client _client;
   final InternetAddressLookup _lookup;
+  final AddressConnector _connect;
 
   bool _enabled = false;
   SearchProvider _provider = SearchProvider.searxng;
@@ -364,7 +374,9 @@ class WebTools extends ChangeNotifier {
   ///
   /// Only public http(s) hosts are allowed: loopback, private, link-local
   /// and similar ranges are refused so a model can't be steered into probing
-  /// this device or its local network.
+  /// this device or its local network. Each hop resolves its host once and
+  /// connects only to the addresses that passed that check, so a DNS answer
+  /// that changes before the connection (DNS rebinding) is never used.
   Future<FetchedPage> fetchPage(String rawUrl) async {
     if (!_allowFetch) {
       throw const WebToolException(
@@ -377,73 +389,86 @@ class WebTools extends ChangeNotifier {
         uri.host.isEmpty) {
       throw WebToolException('Not a web address: $rawUrl');
     }
-    await _assertPublicHost(uri.host);
+    var addresses = await _assertPublicHost(uri.host);
 
     const headers = {
       'accept': 'text/html,text/plain;q=0.9,*/*;q=0.5',
       'user-agent': 'ErebrusAI/1.0 (+https://erebrus.io)',
     };
-    var current = uri;
-    var redirects = 0;
-    http.StreamedResponse response;
-    while (true) {
-      final request = http.Request('GET', current)
-        ..followRedirects = false
-        ..headers.addAll(headers);
-      response = await _client.send(request).timeout(_timeout);
-      final location = response.headers['location'];
-      if (!_redirectStatuses.contains(response.statusCode) ||
-          location == null) {
-        break;
+    final clients = <http.Client>[];
+    try {
+      var current = uri;
+      var redirects = 0;
+      http.StreamedResponse response;
+      while (true) {
+        final client = _pinnedClient(current, addresses);
+        clients.add(client);
+        final request = http.Request('GET', current)
+          ..followRedirects = false
+          ..persistentConnection = false
+          ..headers.addAll(headers);
+        response = await client.send(request).timeout(_timeout);
+        final location = response.headers['location'];
+        if (!_redirectStatuses.contains(response.statusCode) ||
+            location == null) {
+          break;
+        }
+        await response.stream.drain<void>();
+        if (++redirects > 5) {
+          throw const WebToolException('The page redirected too many times');
+        }
+        current = current.resolve(location);
+        if (!(current.scheme == 'https' || current.scheme == 'http')) {
+          throw const WebToolException(
+            'The page redirected to a non-web address',
+          );
+        }
+        // Re-check every hop: a public page may redirect to a private one.
+        addresses = await _assertPublicHost(current.host);
       }
-      await response.stream.drain<void>();
-      if (++redirects > 5) {
-        throw const WebToolException('The page redirected too many times');
-      }
-      current = current.resolve(location);
-      if (!(current.scheme == 'https' || current.scheme == 'http')) {
-        throw const WebToolException(
-          'The page redirected to a non-web address',
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        await response.stream.drain<void>();
+        throw WebToolException(
+          'The page returned HTTP ${response.statusCode}',
         );
       }
-      // Re-check every hop: a public page may redirect to a private one.
-      await _assertPublicHost(current.host);
+      final type = (response.headers['content-type'] ?? '').toLowerCase();
+      if (type.isNotEmpty &&
+          !type.contains('html') &&
+          !type.contains('text') &&
+          !type.contains('xml') &&
+          !type.contains('json')) {
+        await response.stream.drain<void>();
+        throw WebToolException('Unsupported content type: $type');
+      }
+      final bytes = <int>[];
+      await for (final chunk in response.stream.timeout(_timeout)) {
+        bytes.addAll(chunk);
+        if (bytes.length > _maxPageBytes) break;
+      }
+      final raw = utf8.decode(bytes, allowMalformed: true);
+      final (
+        title,
+        text,
+      ) = type.contains('html') || raw.trimLeft().startsWith('<')
+          ? extractReadableText(raw)
+          : ('', raw.replaceAll(RegExp(r'\s+'), ' ').trim());
+      final truncated = text.length > maxPageChars;
+      return FetchedPage(
+        url: current.toString(),
+        title: title,
+        text: truncated ? '${text.substring(0, maxPageChars)}…' : text,
+        truncated: truncated,
+      );
+    } finally {
+      for (final client in clients) {
+        client.close();
+      }
     }
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      await response.stream.drain<void>();
-      throw WebToolException('The page returned HTTP ${response.statusCode}');
-    }
-    final type = (response.headers['content-type'] ?? '').toLowerCase();
-    if (type.isNotEmpty &&
-        !type.contains('html') &&
-        !type.contains('text') &&
-        !type.contains('xml') &&
-        !type.contains('json')) {
-      await response.stream.drain<void>();
-      throw WebToolException('Unsupported content type: $type');
-    }
-    final bytes = <int>[];
-    await for (final chunk in response.stream.timeout(_timeout)) {
-      bytes.addAll(chunk);
-      if (bytes.length > _maxPageBytes) break;
-    }
-    final raw = utf8.decode(bytes, allowMalformed: true);
-    final (
-      title,
-      text,
-    ) = type.contains('html') || raw.trimLeft().startsWith('<')
-        ? extractReadableText(raw)
-        : ('', raw.replaceAll(RegExp(r'\s+'), ' ').trim());
-    final truncated = text.length > maxPageChars;
-    return FetchedPage(
-      url: current.toString(),
-      title: title,
-      text: truncated ? '${text.substring(0, maxPageChars)}…' : text,
-      truncated: truncated,
-    );
   }
 
-  Future<void> _assertPublicHost(String host) async {
+  /// The public addresses [host] resolves to. Throws when any is not public.
+  Future<List<InternetAddress>> _assertPublicHost(String host) async {
     final literal = InternetAddress.tryParse(host);
     final addresses = literal != null
         ? [literal]
@@ -456,6 +481,54 @@ class WebTools extends ChangeNotifier {
         );
       }
     }
+    return addresses;
+  }
+
+  /// A client for one request to [url] that connects only to [addresses],
+  /// in order, and never looks the host up again. TLS is verified against
+  /// the URL's host name.
+  http.Client _pinnedClient(Uri url, List<InternetAddress> addresses) {
+    final client = HttpClient()
+      ..findProxy = ((_) => 'DIRECT')
+      ..connectionTimeout = _timeout
+      ..connectionFactory = (uri, proxyHost, proxyPort) async {
+        // This client exists for the one origin that was checked.
+        if (uri.host != url.host ||
+            uri.port != url.port ||
+            uri.scheme != url.scheme) {
+          throw WebToolException(
+            'Refusing to open ${uri.host}: it was not checked',
+          );
+        }
+        ConnectionTask<Socket>? attempt;
+        var cancelled = false;
+        Future<Socket> connect() async {
+          Object? lastError;
+          for (final address in addresses) {
+            if (cancelled) break;
+            try {
+              final task = attempt = await _connect(address, uri.port);
+              final socket = await task.socket;
+              if (cancelled) {
+                socket.destroy();
+                break;
+              }
+              if (uri.scheme != 'https') return socket;
+              return await SecureSocket.secure(socket, host: uri.host);
+            } on Object catch (error) {
+              lastError = error;
+            }
+          }
+          throw lastError ??
+              SocketException('Connection cancelled', port: uri.port);
+        }
+
+        return ConnectionTask.fromSocket(connect(), () {
+          cancelled = true;
+          attempt?.cancel();
+        });
+      };
+    return IOClient(client);
   }
 
   static String _stripTags(String value) =>
@@ -466,7 +539,8 @@ typedef InternetAddressLookup =
     Future<List<InternetAddress>> Function(String host);
 
 /// False for loopback, private, link-local, CGNAT, multicast, and other
-/// non-public ranges (IPv4 and IPv6, including IPv4-mapped IPv6).
+/// non-public ranges (IPv4 and IPv6, including IPv4-mapped IPv6, NAT64 and
+/// 6to4).
 @visibleForTesting
 bool isPublicAddress(InternetAddress address) {
   final bytes = address.rawAddress;
@@ -476,9 +550,28 @@ bool isPublicAddress(InternetAddress address) {
         bytes.sublist(0, 10).every((b) => b == 0) &&
         bytes[10] == 0xff &&
         bytes[11] == 0xff;
-    if (mapped) {
+    // NAT64 well-known prefix (64:ff9b::a.b.c.d) reaches the IPv4 address it
+    // carries. On an IPv6-only network every IPv4 site resolves to one, so
+    // it is judged by that IPv4 address rather than refused outright.
+    final nat64 =
+        bytes[0] == 0 &&
+        bytes[1] == 0x64 &&
+        bytes[2] == 0xff &&
+        bytes[3] == 0x9b &&
+        bytes.sublist(4, 12).every((b) => b == 0);
+    if (mapped || nat64) {
       return isPublicAddress(InternetAddress.fromRawAddress(bytes.sublist(12)));
     }
+    // The rest of 64:ff9b::/32, such as local-use NAT64 (64:ff9b:1::/48),
+    // translates to whatever the local network chooses, and 6to4
+    // (2002::/16) tunnels to an IPv4 address.
+    if (bytes[0] == 0 &&
+        bytes[1] == 0x64 &&
+        bytes[2] == 0xff &&
+        bytes[3] == 0x9b) {
+      return false;
+    }
+    if (bytes[0] == 0x20 && bytes[1] == 0x02) return false;
     if (address.isLoopback || address.isLinkLocal || address.isMulticast) {
       return false;
     }

@@ -74,3 +74,53 @@ class InferenceMemoryPolicy {
     );
   }
 }
+
+/// The most recent turns of [history] that fit in [contextSize] tokens next
+/// to [systemPrompt], [prompt] and [outputTokens] of answer.
+///
+/// Only user and assistant turns are kept, as whole user-then-assistant
+/// pairs, so the result alternates and ends with an answer: chat templates
+/// such as Gemma's refuse anything else. Consecutive turns from one role are
+/// joined, and a question left without an answer is dropped. Tokens are
+/// estimated at three characters each plus a few for the template, which
+/// overestimates English and leaves room to spare.
+List<InferenceMessage> fitChatHistory({
+  required List<InferenceMessage> history,
+  required String systemPrompt,
+  required String prompt,
+  required int contextSize,
+  required int outputTokens,
+}) {
+  final turns = <InferenceMessage>[];
+  for (final message in history) {
+    final role = message.role.toLowerCase();
+    if (role != 'user' && role != 'assistant') continue;
+    if (message.content.trim().isEmpty) continue;
+    if (turns.isEmpty && role == 'assistant') continue;
+    if (turns.isNotEmpty && turns.last.role == role) {
+      turns.last = InferenceMessage(
+        role: role,
+        content: '${turns.last.content}\n\n${message.content}',
+      );
+    } else {
+      turns.add(InferenceMessage(role: role, content: message.content));
+    }
+  }
+  if (turns.isNotEmpty && turns.last.role == 'user') turns.removeLast();
+
+  int estimate(String text) => (text.length / 3).ceil() + 8;
+  var budget =
+      contextSize -
+      outputTokens -
+      (systemPrompt.trim().isEmpty ? 0 : estimate(systemPrompt)) -
+      estimate(prompt);
+  var start = turns.length;
+  while (start >= 2) {
+    final cost =
+        estimate(turns[start - 2].content) + estimate(turns[start - 1].content);
+    if (cost > budget) break;
+    budget -= cost;
+    start -= 2;
+  }
+  return turns.sublist(start);
+}

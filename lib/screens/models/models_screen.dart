@@ -1490,9 +1490,8 @@ class _LocalListState extends State<_LocalList> {
           !variant.files
               .where((artifact) => artifact.required)
               .every((artifact) => artifact.sha256.isNotEmpty)) {
-        final ok = await ModelDownloadService.instance.download(entry);
-        if (!ok) throw StateError('Legacy model download failed');
-        return;
+        // Models install only with a published checksum.
+        throw StateError(noVerifiedDownloadMessage);
       }
       if (updating) {
         await InferenceService.instance.unload();

@@ -27,6 +27,9 @@ final class NativeLlamaRuntime {
   final LlamaCppBindings _bindings;
   final _LibLlamaCppWrapper _wrapper;
   _LoadedModel? _loaded;
+  // Shutdown must unwind the sync generator through its sampler finally.
+  bool _stopping = false;
+  void requestShutdown() => _stopping = true;
   final List<int> _pendingTokenPieceBytes = <int>[];
 
   LlamaState loadModel(LlamaLoadModelCommand command) {
@@ -269,7 +272,7 @@ final class NativeLlamaRuntime {
     _pendingTokenPieceBytes.clear();
 
     try {
-      while (generated < maxTokens) {
+      while (!_stopping && generated < maxTokens) {
         final token = _bindings.llama_sampler_sample(
           sampler,
           loaded.context,

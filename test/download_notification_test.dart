@@ -168,10 +168,10 @@ void main() {
     test('every download path reports progress to the notification', () {
       // startDownload alone leaves the text frozen for the whole download,
       // which is what shipped: the package path called startDownload and
-      // stopDownload and nothing in between.
+      // stopDownload and nothing in between. (ModelDownloadService no longer
+      // downloads; it only finds models from earlier versions.)
       for (final path in const [
         'lib/services/model_package_service.dart',
-        'lib/services/model_download_service.dart',
         'lib/services/whisper_model_manager.dart',
         'lib/services/speech_package_manager.dart',
       ]) {

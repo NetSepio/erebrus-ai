@@ -440,6 +440,78 @@ void main() {
     );
   });
 
+  test('asks to pair when a node refuses load with its mDNS token', () async {
+    final service = ConnectionService(
+      client: MockClient((request) async {
+        if (request.method == 'POST') {
+          return http.Response(
+            jsonEncode({
+              'error': {
+                'message': 'Loading and unloading models needs its API key.',
+                'type': 'permission_error',
+              },
+            }),
+            403,
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'data': [
+              {'id': 'bonsai'},
+            ],
+          }),
+          200,
+        );
+      }),
+    );
+    final connection = await service.save(
+      provider: ConnectionProvider.erebrus,
+      name: 'Studio',
+      baseUrl: 'http://192.168.1.4:11434/v1',
+      modelIds: const ['bonsai'],
+    );
+    await expectLater(
+      service.loadModel(connection, 'bonsai'),
+      throwsA(
+        isA<ConnectionException>()
+            .having((error) => error.needsPairing, 'needsPairing', isTrue)
+            .having((error) => error.message, 'message', contains('API key')),
+      ),
+    );
+  });
+
+  test('does not ask to pair for other node errors', () async {
+    final service = ConnectionService(
+      client: MockClient((request) async {
+        if (request.method == 'POST') {
+          return http.Response(
+            jsonEncode({
+              'error': {'message': 'busy', 'type': 'busy'},
+            }),
+            409,
+          );
+        }
+        return http.Response('{"data":[]}', 200);
+      }),
+    );
+    final connection = await service.save(
+      provider: ConnectionProvider.erebrus,
+      name: 'Studio',
+      baseUrl: 'http://192.168.1.4:11434/v1',
+      modelIds: const ['bonsai'],
+    );
+    await expectLater(
+      service.loadModel(connection, 'bonsai'),
+      throwsA(
+        isA<ConnectionException>().having(
+          (error) => error.needsPairing,
+          'needsPairing',
+          isFalse,
+        ),
+      ),
+    );
+  });
+
   test('resolves chat targets only for selected models', () async {
     final service = ConnectionService(
       client: MockClient((_) async => http.Response('{"data":[]}', 200)),

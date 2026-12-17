@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -11,12 +13,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// Persistent on-device storage for models, chats and personas.
 ///
+/// Models live where the user can reach them:
 /// - Android: prefers a public `ErebrusAI/` folder on external storage so the
-///   data survives app uninstall (requires storage permissions).
+///   models survive app uninstall (requires storage permissions).
 /// - iOS: stores models under the app documents `ErebrusAI/models` folder,
 ///   which is exposed to the Files app so other apps can import them.
 /// - Desktop (macOS/Windows/Linux): the user may override the models directory
 ///   via Settings to point at an existing folder of GGUF files.
+///
+/// Chats, personas, transcriptions, telemetry and the workspace cache are
+/// private: they live in the app's Application Support folder, which the
+/// Files app, file sharing and other apps can't see ([privateDir]).
 class StorageService {
   StorageService._();
   static final StorageService _instance = StorageService._();
@@ -243,20 +250,70 @@ class StorageService {
     }
   }
 
+  /// The root of the app's private data, inside Application Support.
+  Future<Directory> privateDir() async {
+    final support = await getApplicationSupportDirectory();
+    final dir = Directory(p.join(support.path, 'ErebrusAI'));
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return dir;
+  }
+
+  /// The folders and files [privateDir] holds that older versions kept next
+  /// to the models, where the user and other apps could see them.
+  static const privateEntries = [
+    'chats',
+    'personas',
+    'transcriptions',
+    'telemetry',
+    'org_state.json',
+  ];
+
+  /// Moves chats, personas, transcriptions, telemetry and the workspace
+  /// cache out of the visible `ErebrusAI` folders (iOS Documents, and the
+  /// public Android folder) into [privateDir]. Safe to run on every launch;
+  /// see [migrateIntoPrivateStorage].
+  Future<void> migratePrivateData() async {
+    if (kIsWeb) return;
+    final legacyRoots = <Directory>[];
+    try {
+      final documents = await getApplicationDocumentsDirectory();
+      legacyRoots.add(Directory(p.join(documents.path, 'ErebrusAI')));
+      final public = await _publicRootDir();
+      if (public != null) {
+        legacyRoots.add(Directory(p.join(public.path, 'ErebrusAI')));
+      }
+    } on Object catch (error) {
+      debugPrint('[Storage] could not list legacy folders: $error');
+    }
+    final target = await privateDir();
+    for (final root in legacyRoots) {
+      if (p.equals(root.path, target.path)) continue;
+      try {
+        await migrateIntoPrivateStorage(
+          from: root,
+          to: target,
+          entries: privateEntries,
+        );
+      } on Object catch (error) {
+        debugPrint('[Storage] migration from ${root.path} stopped: $error');
+      }
+    }
+  }
+
   Future<Directory> chatsDir() async {
-    final dir = Directory(p.join((await baseDir()).path, 'chats'));
+    final dir = Directory(p.join((await privateDir()).path, 'chats'));
     if (!await dir.exists()) await dir.create(recursive: true);
     return dir;
   }
 
   Future<Directory> personasDir() async {
-    final dir = Directory(p.join((await baseDir()).path, 'personas'));
+    final dir = Directory(p.join((await privateDir()).path, 'personas'));
     if (!await dir.exists()) await dir.create(recursive: true);
     return dir;
   }
 
   Future<Directory> transcriptionsDir() async {
-    final dir = Directory(p.join((await baseDir()).path, 'transcriptions'));
+    final dir = Directory(p.join((await privateDir()).path, 'transcriptions'));
     if (!await dir.exists()) await dir.create(recursive: true);
     return dir;
   }
@@ -268,10 +325,14 @@ class StorageService {
   }
 
   Future<Directory> telemetryDir() async {
-    final dir = Directory(p.join((await baseDir()).path, 'telemetry'));
+    final dir = Directory(p.join((await privateDir()).path, 'telemetry'));
     if (!await dir.exists()) await dir.create(recursive: true);
     return dir;
   }
+
+  /// The cached workspace list for the signed-in user.
+  Future<File> orgCacheFile() async =>
+      File(p.join((await privateDir()).path, 'org_state.json'));
 
   /// Returns the public external storage root on Android when permission has
   /// already been granted, or null if we should fall back to app-private
@@ -303,6 +364,139 @@ class StorageService {
 }
 
 bool requiresLegacyAndroidStoragePermission(int sdkInt) => sdkInt <= 28;
+
+/// Writes [contents] to [file] through `<file>.part` and a rename, so a
+/// crash leaves the old file or the new one, never a truncated mix.
+Future<void> writeFileAtomically(File file, String contents) async {
+  await file.parent.create(recursive: true);
+  final staging = File('${file.path}.part');
+  await staging.writeAsString(contents, flush: true);
+  try {
+    await staging.rename(file.path);
+  } on FileSystemException {
+    // A platform that won't rename over an existing file.
+    if (!await file.exists()) rethrow;
+    await file.delete();
+    await staging.rename(file.path);
+  }
+}
+
+/// The JSON object [writeFileAtomically] last wrote to [file], or null.
+///
+/// A `<file>.part` that parses is a write that finished but was not renamed
+/// before the app stopped, so it is newer than [file]. One that doesn't
+/// parse was cut short, and [file] still holds the previous save.
+Future<Map<String, dynamic>?> readJsonFileRecovering(File file) async {
+  for (final candidate in [File('${file.path}.part'), file]) {
+    try {
+      if (!await candidate.exists()) continue;
+      final decoded = jsonDecode(await candidate.readAsString());
+      if (decoded is Map<String, dynamic>) return decoded;
+    } on Object catch (error) {
+      debugPrint('[Storage] unreadable ${candidate.path}: $error');
+    }
+  }
+  return null;
+}
+
+/// Moves each of [entries] (files or folders) from [from] into [to].
+///
+/// Nothing is deleted before its copy is in place and verified:
+/// - a file is renamed when both folders share a volume, which is atomic;
+/// - otherwise it is copied to `<name>.part`, its SHA-256 checked against
+///   the original, renamed into place, and only then is the original
+///   deleted;
+/// - when the destination already holds that file, the original is deleted
+///   only if the two are identical. A differing pair is left alone.
+///
+/// Folders are merged file by file and removed once empty. Interrupted at
+/// any point, the next run picks up where this one stopped.
+@visibleForTesting
+Future<void> migrateIntoPrivateStorage({
+  required Directory from,
+  required Directory to,
+  required List<String> entries,
+  @visibleForTesting bool allowRename = true,
+}) async {
+  if (!await from.exists()) return;
+  for (final name in entries) {
+    final source = p.join(from.path, name);
+    final destination = p.join(to.path, name);
+    switch (await FileSystemEntity.type(source, followLinks: false)) {
+      case FileSystemEntityType.directory:
+        await _migrateDirectory(
+          Directory(source),
+          Directory(destination),
+          allowRename,
+        );
+      case FileSystemEntityType.file:
+        await _migrateFile(File(source), File(destination), allowRename);
+      default:
+        break;
+    }
+  }
+}
+
+Future<void> _migrateDirectory(
+  Directory source,
+  Directory destination,
+  bool allowRename,
+) async {
+  await destination.create(recursive: true);
+  final children = await source.list(followLinks: false).toList();
+  for (final child in children) {
+    final target = p.join(destination.path, p.basename(child.path));
+    if (child is Directory) {
+      await _migrateDirectory(child, Directory(target), allowRename);
+    } else if (child is File) {
+      await _migrateFile(child, File(target), allowRename);
+    }
+  }
+  // Only an empty folder is removed; anything left behind stays.
+  try {
+    if (await source.list().isEmpty) await source.delete();
+  } on FileSystemException catch (error) {
+    debugPrint('[Storage] kept ${source.path}: $error');
+  }
+}
+
+Future<void> _migrateFile(File source, File destination, bool allowRename) async {
+  try {
+    if (await destination.exists()) {
+      if (await _sameContents(source, destination)) await source.delete();
+      return;
+    }
+    await destination.parent.create(recursive: true);
+    if (allowRename) {
+      try {
+        await source.rename(destination.path);
+        return;
+      } on FileSystemException {
+        // Another volume: copy and verify below.
+      }
+    }
+    final staging = File('${destination.path}.part');
+    await source.copy(staging.path);
+    if (!await _sameContents(source, staging)) {
+      await staging.delete();
+      debugPrint('[Storage] copy of ${source.path} did not verify; kept it');
+      return;
+    }
+    await staging.rename(destination.path);
+    await source.delete();
+  } on FileSystemException catch (error) {
+    debugPrint('[Storage] could not move ${source.path}: $error');
+  }
+}
+
+Future<bool> _sameContents(File a, File b) async {
+  if (await a.length() != await b.length()) return false;
+  final digests = await Future.wait([
+    sha256.bind(a.openRead()).first,
+    sha256.bind(b.openRead()).first,
+  ]);
+  return digests[0] == digests[1];
+}
 
 Future<int?> _androidSdkInt() async {
   try {

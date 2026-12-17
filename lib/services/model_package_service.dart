@@ -5,10 +5,10 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
-import 'package:uuid/uuid.dart';
 
 import '../data/catalog_entry.dart';
 import '../data/installed_model.dart';
+import 'resumable_download.dart';
 import 'storage_service.dart';
 import 'power_service.dart';
 
@@ -27,6 +27,11 @@ class ModelPackageService extends ChangeNotifier {
 
   final Future<Directory> Function() _modelsDirectoryProvider;
   final HttpClient Function() _httpClientProvider;
+
+  /// A download that receives nothing for this long fails, and resumes on
+  /// the next attempt.
+  @visibleForTesting
+  Duration idleTimeout = const Duration(seconds: 60);
   final Map<String, InstalledModel> _installed = {};
   final Map<String, InstalledModel> _previous = {};
   final Set<String> _downloading = {};
@@ -88,6 +93,7 @@ class ModelPackageService extends ChangeNotifier {
     _previous.clear();
     final index = await _indexFile;
     if (!await index.exists()) {
+      await _clearStaleStaging();
       notifyListeners();
       return;
     }
@@ -112,8 +118,52 @@ class ModelPackageService extends ChangeNotifier {
       // A corrupt index never makes an unverified package runnable.
       _installed.clear();
       _previous.clear();
-    } finally {
-      notifyListeners();
+    }
+    await _clearStaleStaging();
+    notifyListeners();
+  }
+
+  /// How long an interrupted download stays resumable.
+  static const stagingLifetime = Duration(days: 7);
+
+  /// Deletes staging folders that will not be resumed: ones from before
+  /// downloads could resume (named with a random id), ones for a package
+  /// that is now installed, and ones untouched for [stagingLifetime].
+  Future<void> _clearStaleStaging() async {
+    try {
+      final models = await _modelsDirectoryProvider();
+      if (!await models.exists()) return;
+      final legacy = RegExp(
+        r'\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+        r'\.part$',
+      );
+      final installed = {
+        for (final record in _installed.values)
+          if (record.runnable) '.${_safeName(record.variantId)}.part',
+      };
+      final now = DateTime.now();
+      await for (final entity in models.list()) {
+        if (entity is! Directory) continue;
+        final name = p.basename(entity.path);
+        if (!name.startsWith('.') || !name.endsWith('.part')) continue;
+        if (_downloading.any((id) => name == '.${_safeName(id)}.part')) {
+          continue;
+        }
+        var stale = legacy.hasMatch(name) || installed.contains(name);
+        if (!stale) {
+          // Judged by the files: appending to one does not touch the folder.
+          DateTime? newest;
+          await for (final file in entity.list()) {
+            final modified = (await file.stat()).modified;
+            if (newest == null || modified.isAfter(newest)) newest = modified;
+          }
+          newest ??= (await entity.stat()).modified;
+          stale = now.difference(newest) > stagingLifetime;
+        }
+        if (stale) await entity.delete(recursive: true);
+      }
+    } on Object catch (error) {
+      debugPrint('[Models] could not clear old downloads: $error');
     }
   }
 
@@ -165,11 +215,9 @@ class ModelPackageService extends ChangeNotifier {
         return existing!;
       }
 
+      // A fixed name, so a download that stopped resumes where it was.
       staging = Directory(
-        p.join(
-          models.path,
-          '.${_safeName(variant.id)}.${const Uuid().v4()}.part',
-        ),
+        p.join(models.path, '.${_safeName(variant.id)}.part'),
       );
       await staging.create(recursive: true);
       final files = <InstalledModelFile>[];
@@ -185,7 +233,7 @@ class ModelPackageService extends ChangeNotifier {
         final destination = File(
           p.join(staging.path, _safeFilename(artifact.filename)),
         );
-        await _downloadArtifact(
+        final verified = await _downloadArtifact(
           variant.id,
           artifact,
           destination,
@@ -210,7 +258,6 @@ class ModelPackageService extends ChangeNotifier {
             onProgress?.call(artifactId, aggregateReceived, aggregateTotal);
           },
         );
-        final verified = await _verifyArtifact(artifact, destination);
         files.add(verified);
         completedBytes += verified.sizeBytes;
       }
@@ -258,8 +305,16 @@ class ModelPackageService extends ChangeNotifier {
       await _saveIndex();
       notifyListeners();
       return installed;
-    } on Object {
-      if (staging != null && await staging.exists()) {
+    } on Object catch (error) {
+      // A download that stopped on a network or disk error keeps its staging
+      // folder so the next attempt resumes. A cancel, or a file that failed
+      // its checks, starts over.
+      final resumable =
+          !_cancelled.contains(variant.id) &&
+          (error is IOException ||
+              error is TimeoutException ||
+              (error is ModelPackageException && error.code == 'http_error'));
+      if (staging != null && !resumable && await staging.exists()) {
         await staging.delete(recursive: true);
       }
       if (replaceExisting && activated && displaced != null) {
@@ -388,15 +443,22 @@ class ModelPackageService extends ChangeNotifier {
     return verified;
   }
 
-  Future<void> _downloadArtifact(
+  /// Downloads one file into [destination], resuming an earlier attempt,
+  /// and checks its size and SHA-256 as it arrives.
+  Future<InstalledModelFile> _downloadArtifact(
     String variantId,
     Artifact artifact,
     File destination, {
     ModelDownloadProgress? onProgress,
   }) async {
+    if (artifact.sha256.isEmpty) {
+      throw ModelPackageException(
+        'checksum_missing',
+        '${artifact.id} has no SHA-256 checksum',
+      );
+    }
     final client = _httpClientProvider();
     _activeClients[variantId] = client;
-    IOSink? sink;
     try {
       if (_cancelled.contains(variantId)) {
         throw const ModelPackageException(
@@ -404,31 +466,43 @@ class ModelPackageService extends ChangeNotifier {
           'Model download was cancelled',
         );
       }
-      final request = await client.getUrl(Uri.parse(artifact.downloadUrl));
-      final response = await request.close();
-      if (response.statusCode != HttpStatus.ok) {
-        throw ModelPackageException(
-          'http_error',
-          '${artifact.id}: HTTP ${response.statusCode}',
+      final file = await _reuseVerified(artifact, destination);
+      if (file != null) return file;
+      final result = await downloadResumable(
+        client: client,
+        url: Uri.parse(artifact.downloadUrl),
+        destination: destination,
+        expectedBytes: artifact.sizeBytes,
+        expectedSha256: artifact.sha256,
+        idleTimeout: idleTimeout,
+        isCancelled: () => _cancelled.contains(variantId),
+        onProgress: (received, total) =>
+            onProgress?.call(artifact.id, received, total),
+      );
+      return InstalledModelFile(
+        artifactId: artifact.id,
+        relativePath: _safeFilename(artifact.filename),
+        sizeBytes: result.sizeBytes,
+        sha256: result.sha256,
+      );
+    } on DownloadIntegrityException catch (error) {
+      throw ModelPackageException(
+        error.code,
+        error.code == 'checksum_mismatch'
+            ? '${artifact.id} failed SHA-256 verification'
+            : '${artifact.id}: ${error.message}',
+      );
+    } on DownloadStatusException catch (error) {
+      if (_cancelled.contains(variantId)) {
+        throw const ModelPackageException(
+          'download_cancelled',
+          'Model download was cancelled',
         );
       }
-      final expectedTotal =
-          artifact.sizeBytes ?? response.headers.contentLength;
-      var received = 0;
-      sink = destination.openWrite();
-      await for (final chunk in response) {
-        if (_cancelled.contains(variantId)) {
-          throw const ModelPackageException(
-            'download_cancelled',
-            'Model download was cancelled',
-          );
-        }
-        sink.add(chunk);
-        received += chunk.length;
-        onProgress?.call(artifact.id, received, expectedTotal);
-      }
-      await sink.close();
-      sink = null;
+      throw ModelPackageException(
+        'http_error',
+        '${artifact.id}: HTTP ${error.statusCode}',
+      );
     } on Object {
       if (_cancelled.contains(variantId)) {
         throw const ModelPackageException(
@@ -438,11 +512,25 @@ class ModelPackageService extends ChangeNotifier {
       }
       rethrow;
     } finally {
-      await sink?.close();
       if (identical(_activeClients[variantId], client)) {
         _activeClients.remove(variantId);
       }
       client.close(force: true);
+    }
+  }
+
+  /// A file that finished in an earlier attempt of the same package, before
+  /// a later file failed. Read once to check it; otherwise deleted.
+  Future<InstalledModelFile?> _reuseVerified(
+    Artifact artifact,
+    File destination,
+  ) async {
+    if (!await destination.exists()) return null;
+    try {
+      return await _verifyArtifact(artifact, destination);
+    } on ModelPackageException {
+      await destination.delete();
+      return null;
     }
   }
 

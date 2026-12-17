@@ -21,6 +21,19 @@ final class FakeLibLlamaCppPlatform extends LibLlamaCppPlatform
 }
 
 void main() {
+  test('cancel at ready releases the worker on repeated starts', () async {
+    final platform = FakeLibLlamaCppPlatform();
+    final client = LibLlamaCpp(platform: platform);
+    for (var i = 0; i < 5; i++) {
+      final ready = await client
+          .transform(const Stream<LlamaCommand>.empty())
+          .first
+          .timeout(const Duration(seconds: 5));
+      expect(ready, isA<LlamaReadyResponse>());
+    }
+    expect(platform.resolveCount, 5);
+  });
+
   test('resolves the native library before loading a model', () async {
     final platform = FakeLibLlamaCppPlatform();
     final client = LibLlamaCpp(platform: platform);

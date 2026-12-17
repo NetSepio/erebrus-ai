@@ -50,13 +50,17 @@ final class LibLlamaCpp implements LlamaEngine {
       return;
     }
 
-    yield LlamaReadyResponse(library: library);
-
     try {
+      yield LlamaReadyResponse(library: library);
       await for (final command in commands) {
-        yield* actor.dispatch(command);
-        if (command is LlamaGenerateCommand ||
-            command is LlamaGenerateMessagesCommand) {
+        var failed = false;
+        yield* actor.dispatch(command).map((response) {
+          if (response is LlamaErrorResponse) failed = true;
+          return response;
+        });
+        if (!failed &&
+            (command is LlamaGenerateCommand ||
+                command is LlamaGenerateMessagesCommand)) {
           // The worker closes each dispatch stream when native generation
           // finishes, but that boundary was previously swallowed here. Expose
           // it so a retained runtime can complete one request without
@@ -68,7 +72,7 @@ final class LibLlamaCpp implements LlamaEngine {
         }
       }
     } finally {
-      actor.close();
+      await actor.close();
     }
   }
 }

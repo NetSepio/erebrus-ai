@@ -10,14 +10,14 @@ import 'native_runtime.dart';
 
 final class InferenceIsolate {
   InferenceIsolate._({
-    required Isolate isolate,
+    required Future<void> exited,
     required SendPort commandPort,
     required StreamSubscription<Object?> subscription,
-  }) : _isolate = isolate,
+  }) : _exited = exited,
        _commandPort = commandPort,
        _subscription = subscription;
 
-  final Isolate _isolate;
+  final Future<void> _exited;
   final SendPort _commandPort;
   final StreamSubscription<Object?> _subscription;
   final Map<int, StreamController<LlamaResponse>> _pending = {};
@@ -54,19 +54,28 @@ final class InferenceIsolate {
       }
     });
 
-    final isolate = await Isolate.spawn(
+    final exit = ReceivePort();
+    final exited = exit.first.then<void>((_) {
+      if (!ready.isCompleted) {
+        ready.completeError(
+          StateError('Inference worker exited during startup'),
+        );
+      }
+    });
+    await Isolate.spawn(
       _runInferenceWorker,
       _StartMessage(
         replyPort: receivePort.sendPort,
         library: library,
         initialState: initialState,
       ),
+      onExit: exit.sendPort,
       debugName: 'lib_llama_cpp_inference',
     );
 
     final commandPort = await ready.future;
     actor = InferenceIsolate._(
-      isolate: isolate,
+      exited: exited,
       commandPort: commandPort,
       subscription: subscription,
     );
@@ -87,9 +96,9 @@ final class InferenceIsolate {
     return controller.stream;
   }
 
-  void close() {
+  Future<void> close() async {
     if (_isClosed) {
-      return;
+      return _exited;
     }
     _isClosed = true;
     _commandPort.send(const _ShutdownMessage());
@@ -97,8 +106,8 @@ final class InferenceIsolate {
       unawaited(controller.close());
     }
     _pending.clear();
-    unawaited(_subscription.cancel());
-    _isolate.kill(priority: Isolate.immediate);
+    await _subscription.cancel();
+    await _exited;
   }
 }
 
@@ -162,10 +171,38 @@ void _runInferenceWorker(_StartMessage start) {
     start.replyPort.send(_ResponseEnvelope(requestId: requestId, isDone: true));
   }
 
-  receivePort.listen((message) {
-    if (message is _ShutdownMessage) {
+  // Commands are dispatched serially. While a generator is suspended,
+  // shutdown may request cancellation but must never free its live context.
+  var generating = false;
+  var stopping = false;
+  void finish() {
+    try {
       runtime?.close();
+    } finally {
       receivePort.close();
+    }
+  }
+
+  Future<void> generate(int id, Iterable<LlamaResponse> responses) async {
+    generating = true;
+    try {
+      for (final response in responses) {
+        if (!stopping) {
+          send(id, response);
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+    } finally {
+      generating = false;
+      if (stopping) finish();
+    }
+  }
+
+  receivePort.listen((message) async {
+    if (message is _ShutdownMessage) {
+      stopping = true;
+      runtime?.requestShutdown();
+      if (!generating) finish();
       return;
     }
 
@@ -173,6 +210,15 @@ void _runInferenceWorker(_StartMessage start) {
       return;
     }
 
+    if (stopping) return;
+    if (generating) {
+      send(
+        message.requestId,
+        const LlamaErrorResponse(message: 'Generation in progress.'),
+      );
+      done(message.requestId);
+      return;
+    }
     final command = message.command;
     switch (command) {
       case LlamaLoadModelCommand():
@@ -201,9 +247,7 @@ void _runInferenceWorker(_StartMessage start) {
           );
         } else {
           try {
-            for (final response in runtime.generate(command)) {
-              send(message.requestId, response);
-            }
+            await generate(message.requestId, runtime.generate(command));
           } on NativeLlamaException catch (error) {
             send(message.requestId, LlamaErrorResponse(message: error.message));
           } on Object catch (error) {
@@ -223,9 +267,10 @@ void _runInferenceWorker(_StartMessage start) {
           );
         } else {
           try {
-            for (final response in runtime.generateMessages(command)) {
-              send(message.requestId, response);
-            }
+            await generate(
+              message.requestId,
+              runtime.generateMessages(command),
+            );
           } on NativeLlamaException catch (error) {
             send(message.requestId, LlamaErrorResponse(message: error.message));
           } on Object catch (error) {

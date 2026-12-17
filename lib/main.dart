@@ -35,6 +35,14 @@ Future<void> main() async {
   // Keep downloads / serving alive in the background and the screen on.
   PowerService.instance.initialize();
 
+  // Chats and other private data moved out of the folders the Files app
+  // and other apps can see. Runs every launch; a finished move is a no-op.
+  try {
+    await StorageService.instance.migratePrivateData();
+  } on Object catch (error) {
+    debugPrint('[Storage] private data migration failed: $error');
+  }
+
   // Re-hydrate chats and personas so the first screens have data.
   await ChatService.instance.load();
   await PersonaService.instance.load();

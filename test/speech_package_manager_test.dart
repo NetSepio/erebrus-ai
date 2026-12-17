@@ -130,4 +130,55 @@ void main() {
       }
     }
   });
+
+  test('resumes after a dropped connection without refetching', () async {
+    final requests = <String>[];
+    var drop = true;
+    server.listen((request) async {
+      final name = p.basename(request.uri.path);
+      final bytes = files[name]!;
+      final range = request.headers.value(HttpHeaders.rangeHeader);
+      requests.add('$name ${range ?? 'whole'}');
+      if (drop && name == 'tokens.txt') {
+        request.response.contentLength = bytes.length;
+        final socket = await request.response.detachSocket();
+        socket.add(bytes.sublist(0, 3));
+        await socket.flush();
+        socket.destroy();
+        return;
+      }
+      final start = int.tryParse(
+        RegExp(r'bytes=(\d+)-').firstMatch(range ?? '')?.group(1) ?? '',
+      );
+      if (start != null) {
+        request.response.statusCode = HttpStatus.partialContent;
+        request.response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes $start-${bytes.length - 1}/${bytes.length}',
+        );
+      }
+      final body = bytes.sublist(start ?? 0);
+      request.response.contentLength = body.length;
+      request.response.add(body);
+      await request.response.close();
+    });
+    final manager = SpeechPackageManager(
+      spec: spec(),
+      directoryProvider: () async => directory,
+    );
+
+    await expectLater(manager.install(), throwsA(isA<IOException>()));
+    drop = false;
+    final path = await manager.install();
+
+    expect(requests, [
+      'model.onnx whole',
+      'tokens.txt whole',
+      'tokens.txt bytes=3-',
+    ]);
+    for (final name in files.keys) {
+      expect(File(p.join(path, name)).readAsBytesSync(), files[name]);
+    }
+    expect(Directory('$path.part').existsSync(), isFalse);
+  });
 }

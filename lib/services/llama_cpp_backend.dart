@@ -179,9 +179,8 @@ class LlamaCppBackend implements InferenceBackend {
     _generation = null;
     unawaited(output.close());
 
-    // The vendored actor processes native generation synchronously. Cancelling
-    // its response subscription terminates that worker safely; the next request
-    // reloads the retained model rather than risking interleaved output.
+    // Wait for the worker to free the sampler, context and model before
+    // another request can load a replacement.
     await _shutdownRuntime();
   }
 

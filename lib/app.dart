@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,10 @@ import 'auth/wallet_auth_controller.dart';
 import 'org/org_state.dart';
 import 'screens/onboarding/onboarding_flow.dart';
 import 'screens/shell.dart';
+import 'services/chat_service.dart';
+import 'services/inference_service.dart';
+import 'services/local_server_service.dart';
+import 'services/model_memory_guard.dart';
 import 'state/app_state.dart';
 import 'theme/app_colors.dart';
 
@@ -28,6 +33,15 @@ class _ErebrusAppState extends State<ErebrusApp> with WidgetsBindingObserver {
   /// Fetches the workspace policy again while the app stays open, so a
   /// workspace that turns `required` applies without a restart.
   Timer? _policyRefresh;
+
+  final _memoryGuard = ModelMemoryGuard(
+    isMobile: Platform.isAndroid || Platform.isIOS,
+    isServing: () => LocalServerService.instance.isRunning,
+    hasLoadedModel: () => InferenceService.instance.hasLoadedModel,
+    stopLocalGeneration: () => ChatService.instance.stopLocal(),
+    saveChats: () => ChatService.instance.saveActive(),
+    unloadModel: () => InferenceService.instance.unload(),
+  );
 
   @override
   void initState() {
@@ -53,7 +67,13 @@ class _ErebrusAppState extends State<ErebrusApp> with WidgetsBindingObserver {
   }
 
   @override
+  void didHaveMemoryPressure() {
+    unawaited(_memoryGuard.onMemoryPressure());
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    unawaited(_memoryGuard.onLifecycle(state));
     if (state == AppLifecycleState.resumed) {
       unawaited(
         widget.auth.revalidateSession().then(

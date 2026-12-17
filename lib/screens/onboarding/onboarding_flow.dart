@@ -698,25 +698,9 @@ class _FirstModelPageState extends State<FirstModelPage> {
         }
       }
     } else {
-      ok = await ModelDownloadService.instance.download(entry);
-      if (ok && variant != null) {
-        final modelPath = await ModelDownloadService.instance.modelPath(
-          entry.id,
-        );
-        if (modelPath == null) {
-          ok = false;
-        } else {
-          final readiness = await InferenceReadinessService().verify(
-            variant: variant,
-            packagePath: modelPath,
-            contextSize: _profile?.type == DeviceType.mobile ? 2048 : 8192,
-          );
-          ok = readiness.runnable;
-          if (!ok && mounted) {
-            setState(() => _error = readiness.reason);
-          }
-        }
-      }
+      // Models install only with a published checksum.
+      if (mounted) setState(() => _error = noVerifiedDownloadMessage);
+      return;
     }
     if (cancelled) return;
     if (!ok && mounted) {

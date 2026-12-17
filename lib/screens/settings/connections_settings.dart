@@ -470,6 +470,7 @@ class ConnectionModelsCard extends StatelessWidget {
                       app.selectedModelId == model.id,
                   busy: service.isModelBusy(connection.id, model.id),
                   reachable: error == null && !refreshing,
+                  onPair: onEdit,
                   onUse: () {
                     app.selectConnectionModel(connection, model.id);
                     if (onUse != null) {
@@ -585,6 +586,7 @@ class _RemoteModelRow extends StatelessWidget {
     required this.busy,
     required this.reachable,
     required this.onUse,
+    this.onPair,
   });
 
   final ModelConnection connection;
@@ -596,6 +598,10 @@ class _RemoteModelRow extends StatelessWidget {
   /// last known model state can't be trusted.
   final bool reachable;
   final VoidCallback onUse;
+
+  /// Opens this connection's editor, where the user can scan the node's
+  /// pairing code. Offered when a node refuses Load or Offload (D4).
+  final VoidCallback? onPair;
 
   @override
   Widget build(BuildContext context) {
@@ -707,11 +713,20 @@ class _RemoteModelRow extends StatelessWidget {
       }
     } on Object catch (error) {
       if (!context.mounted) return;
+      final pair = error is ConnectionException && error.needsPairing
+          ? onPair
+          : null;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             '${loaded ? 'Offload' : 'Load'} failed: ${error is ConnectionException ? error.message : error}',
           ),
+          duration: pair == null
+              ? const Duration(seconds: 4)
+              : const Duration(seconds: 10),
+          action: pair == null
+              ? null
+              : SnackBarAction(label: 'Pair', onPressed: pair),
         ),
       );
     }
@@ -1022,7 +1037,10 @@ class _ConnectionEditorState extends State<_ConnectionEditor> {
               title: 'Connection name',
               field: EreTextField(controller: _name, hint: _provider.label),
             ),
-            if (canScanPairingCode && !_editing)
+            // Also when editing an Erebrus AI node, so a connection found
+            // over mDNS can be paired with the node's persistent key (D4).
+            if (canScanPairingCode &&
+                (!_editing || _provider == ConnectionProvider.erebrus))
               SettingsFormRow(
                 title: 'Erebrus AI host',
                 description:

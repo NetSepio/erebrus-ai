@@ -56,10 +56,13 @@ class InferenceService extends ChangeNotifier {
   double? get lastTokensPerSecond => _lastTokensPerSecond;
   bool get lastOutputWasTruncated => _lastOutputWasTruncated;
 
+  /// Streams the answer to [prompt]. [history] holds the conversation
+  /// before it; the most recent turns that fit the context are sent.
   Stream<String> generate({
     required String modelId,
     required String prompt,
     String systemPrompt = '',
+    List<InferenceMessage> history = const [],
     int maxOutputTokens = 768,
     double temperature = 0.7,
     double topP = 0.9,
@@ -103,6 +106,13 @@ class InferenceService extends ChangeNotifier {
     final outputTokens = mobile
         ? maxOutputTokens.clamp(1, contextSize - 256)
         : maxOutputTokens;
+    final turns = fitChatHistory(
+      history: history,
+      systemPrompt: systemPrompt,
+      prompt: prompt,
+      contextSize: contextSize,
+      outputTokens: outputTokens,
+    );
 
     _activeModelId = modelId;
     _generating = true;
@@ -110,7 +120,8 @@ class InferenceService extends ChangeNotifier {
     _lastOutputWasTruncated = false;
     notifyListeners();
     debugPrint(
-      '[Inference] starting $modelId (ctx=$contextSize, max=$outputTokens)',
+      '[Inference] starting $modelId (ctx=$contextSize, max=$outputTokens, '
+      'turns=${turns.length})',
     );
 
     try {
@@ -128,6 +139,7 @@ class InferenceService extends ChangeNotifier {
           messages: [
             if (systemPrompt.trim().isNotEmpty)
               InferenceMessage(role: 'system', content: systemPrompt.trim()),
+            ...turns,
             InferenceMessage(role: 'user', content: prompt),
           ],
           maxOutputTokens: outputTokens,
